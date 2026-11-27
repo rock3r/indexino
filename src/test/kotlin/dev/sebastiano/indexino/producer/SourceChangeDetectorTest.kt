@@ -4,6 +4,7 @@ import dev.sebastiano.indexino.core.xodus.XodusCodeIndexStore
 import dev.sebastiano.indexino.producer.xml.ResourceMetadata
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -47,36 +48,70 @@ class SourceChangeDetectorTest {
 
     @Test
     fun `failed full capture propagates the missing file and stops other readers`() {
+        assertFailedCaptureStopsReaders(cancelAtAdmission = false)
+    }
+
+    @Test
+    fun `failed full capture cancels sibling readers still at admission`() {
+        assertFailedCaptureStopsReaders(cancelAtAdmission = true)
+    }
+
+    private fun assertFailedCaptureStopsReaders(cancelAtAdmission: Boolean) {
         val sources = (0 until 68).map { IndexedSource.workspace(Path.of("root"), "$it.kt") }
-        val readers = CountDownLatch(4)
+        val readers = CountDownLatch(3)
         val stopped = CountDownLatch(3)
         val interrupted = AtomicInteger()
+        val admission = CountDownLatch(if (cancelAtAdmission) 1 else 0)
         val neverReleased = CountDownLatch(1)
+        val readerThreads = ConcurrentHashMap.newKeySet<Thread>()
+        val completedReaders = ConcurrentHashMap.newKeySet<Thread>()
 
         assertFailsWith<NoSuchFileException> {
             SourceContentSnapshot.capture(
                 sources,
                 readBytes = { path ->
-                    readers.countDown()
-                    assertTrue(readers.await(3, TimeUnit.SECONDS))
-                    if (path.fileName.toString() == "0.kt")
+                    if (path.fileName.toString() == "0.kt") {
+                        assertTrue(readers.await(3, TimeUnit.SECONDS))
                         throw NoSuchFileException(path.toString())
-                    try {
-                        assertTrue(
-                            neverReleased.await(10, TimeUnit.SECONDS),
-                            "Reader was not cancelled",
-                        )
-                    } catch (error: InterruptedException) {
-                        interrupted.incrementAndGet()
-                        throw error
-                    } finally {
-                        stopped.countDown()
                     }
-                    byteArrayOf()
+                    val reader = Thread.currentThread()
+                    assertTrue(readerThreads.add(reader), "Reader unexpectedly resumed work")
+                    try {
+                        try {
+                            if (cancelAtAdmission) readers.countDown()
+                            assertTrue(
+                                admission.await(10, TimeUnit.SECONDS),
+                                "Reader was not cancelled at admission",
+                            )
+                            if (!cancelAtAdmission) readers.countDown()
+                            assertTrue(
+                                neverReleased.await(10, TimeUnit.SECONDS),
+                                "Reader was not cancelled",
+                            )
+                        } catch (error: InterruptedException) {
+                            interrupted.incrementAndGet()
+                            throw error
+                        } finally {
+                            stopped.countDown()
+                        }
+                        byteArrayOf()
+                    } finally {
+                        completedReaders.add(reader)
+                    }
                 },
             )
         }
-        assertEquals(0, stopped.count, "Capture returned while readers were still running")
+        assertEquals(3, readerThreads.size, "Expected three started sibling readers")
+        assertEquals(
+            readerThreads,
+            completedReaders,
+            "Capture returned before all started reader callbacks completed",
+        )
+        readerThreads.forEach { reader ->
+            reader.join(3_000)
+            assertTrue(!reader.isAlive, "Capture worker ${reader.name} did not terminate")
+        }
+        assertEquals(0, stopped.count, "Sibling reader cleanup did not run")
         assertEquals(3, interrupted.get(), "Sibling readers were not interrupted")
     }
 
