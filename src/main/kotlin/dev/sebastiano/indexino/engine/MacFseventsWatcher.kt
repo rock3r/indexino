@@ -27,6 +27,7 @@ internal class MacFseventsWatcher(
     private val id = NEXT_ID.incrementAndGet()
     private lateinit var stream: MemorySegment
     private lateinit var runLoop: MemorySegment
+    private val hotFiles: MacFseventsHotFiles?
     private val thread =
         Thread(::run, "indexino-fsevents").apply {
             isDaemon = true
@@ -36,7 +37,10 @@ internal class MacFseventsWatcher(
     init {
         INSTANCES[id] = this
         ready.await()
+        hotFiles = runCatching { MacFseventsHotFiles(root, ::flushForTests) }.getOrNull()
     }
+
+    internal fun observeKnownSource(path: Path) = hotFiles?.observe(path)
 
     internal fun flushForTests() {
         fsevents("FSEventStreamFlushSync", FLUSH_SYNC, stream)
@@ -48,18 +52,31 @@ internal class MacFseventsWatcher(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        if (::stream.isInitialized) {
-            fsevents("FSEventStreamStop", STOP, stream)
-            fsevents("FSEventStreamInvalidate", INVALIDATE, stream)
+        // Never release the stream while an off-runloop flush may still be using it. Runtime
+        // shutdown can interrupt this thread; finish the join before restoring that interrupt.
+        var interrupted = Thread.interrupted()
+        try {
+            hotFiles?.close()
+            interrupted = Thread.interrupted() || interrupted
+            if (::stream.isInitialized) {
+                fsevents("FSEventStreamStop", STOP, stream)
+                fsevents("FSEventStreamInvalidate", INVALIDATE, stream)
+            }
+            while (thread.isAlive) {
+                if (::runLoop.isInitialized) coreFoundation("CFRunLoopStop", RUN_LOOP_STOP, runLoop)
+                try {
+                    thread.join(RUN_LOOP_STOP_RETRY_MILLIS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            INSTANCES.remove(id)
+            if (::stream.isInitialized) STREAMS.remove(stream.address())
+            if (::stream.isInitialized) fsevents("FSEventStreamRelease", RELEASE, stream)
+            arena.close()
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
-        while (thread.isAlive) {
-            if (::runLoop.isInitialized) coreFoundation("CFRunLoopStop", RUN_LOOP_STOP, runLoop)
-            thread.join(RUN_LOOP_STOP_RETRY_MILLIS)
-        }
-        INSTANCES.remove(id)
-        if (::stream.isInitialized) STREAMS.remove(stream.address())
-        if (::stream.isInitialized) fsevents("FSEventStreamRelease", RELEASE, stream)
-        arena.close()
     }
 
     private fun run() {

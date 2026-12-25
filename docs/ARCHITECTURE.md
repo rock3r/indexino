@@ -134,6 +134,13 @@ example external included builds) are registered with the JDK `WatchService`, wh
 The stream uses NoDefer to deliver the first event after a quiet period without waiting for the
 100 ms native coalescing window; later events still coalesce, and the controller's 150 ms debounce
 still applies before a refresh starts.
+On macOS, a bounded hotset may also keep kqueue descriptors for up to 64 recently reported known
+source files and their direct parents. A write or a verified target-inode replacement schedules an
+off-runloop flush of that same FSEvents stream after 20 ms; parent notifications for unrelated
+children do not flush it. A replaced file is rearmed by its parent's notification. These signals
+never create a path hint or dirty epoch: FSEvents remains the only authority, including for cold,
+unwatched, nested and unarmable paths. Native-watch failure leaves ordinary FSEvents delivery in
+place, and early flushes do not guarantee a faster refresh on every edit.
 Paths inside `.git` directories and the Indexino cache are ignored on every transport: Git's index
 bookkeeping during origin resolution is not a source edit and must not schedule another refresh.
 A `.git` entry being created or removed still re-resolves topology; a polled modification of that

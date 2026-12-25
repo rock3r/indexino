@@ -532,6 +532,9 @@ internal class AutoRefreshController(
         generateSequence(changed) { it.parent }
             .forEach { directory -> requestsByDirectory[directory]?.let(affected::addAll) }
         affected.forEach { enqueue(it, changed) }
+        if (affected.any { changed in sourcePathsByRequest[it].orEmpty() }) {
+            (macWatcher as? MacFseventsWatcher)?.observeKnownSource(changed)
+        }
     }
 
     private fun onWatcherOverflow() = invalidateCoverage(directoriesByRequest.keys)
