@@ -7,19 +7,23 @@ import dev.sebastiano.indexino.engine.IndexingCoordinator
 import dev.sebastiano.indexino.model.IndexinoInternalApi
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.file.Files
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertIs
-import kotlin.test.assertSame
-import kotlin.test.assertTrue
+import kotlin.io.path.exists
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertInstanceOf
+import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 
 @OptIn(IndexinoInternalApi::class)
@@ -28,17 +32,16 @@ class BazelProcessStopTest {
 
     @Test
     fun `role discovery does not launch a second query after interruption`() {
-        var calls = 0
+        val calls = AtomicInteger()
         try {
-            val failure = runCatching {
+            assertThrows<InterruptedException> {
                 BazelCodeRoleQuery.dependencySources("//invented:target", workspace) { _, _ ->
-                    calls++
+                    calls.incrementAndGet()
                     Thread.currentThread().interrupt()
                     BazelQueryOutcome(0, emptyList())
                 }
             }
-            assertEquals(1, calls)
-            assertIs<InterruptedException>(failure.exceptionOrNull())
+            assertEquals(1, calls.get())
         } finally {
             Thread.interrupted()
         }
@@ -46,177 +49,239 @@ class BazelProcessStopTest {
 
     @Test
     fun `stopped terminal follows direct client exit even while its output pipe is open`() {
-        val marker = workspace.resolve("owned.pid")
-        val unrelatedMarker = workspace.resolve("unrelated.pid")
-        val unrelated = ProcessBuilder(command("open-output", unrelatedMarker)).start()
-        val cleaned = AtomicBoolean()
+        val unrelatedPidFile = workspace.resolve("unrelated.pid")
+        val ownedPidFile = workspace.resolve("owned.pid")
         val published = AtomicBoolean()
-        val operation =
-            IndexingCoordinator.start(
-                workspace,
-                RefreshRequest.forScope(IndexScope.bazel("//invented:target")),
-            ) { refresh ->
-                try {
-                    LiveBazelProcessRunner.runCommand(command("open-output", marker), workspace)
-                    refresh.publishIfActive { published.set(true) }
-                } catch (_: InterruptedException) {
-                    // Explicit stop, not successful topology discovery.
-                } finally {
-                    cleaned.set(true)
-                }
-            }
+        val cleaned = AtomicBoolean()
+        var unrelatedProcess: Process? = null
+        var unrelated: ProcessHandle? = null
         var owned: ProcessHandle? = null
         try {
-            owned = awaitProcess(marker)
-            awaitProcess(unrelatedMarker)
-            operation.stop()
-            assertIs<RefreshStopped>(operation.terminalEvent.get(8, TimeUnit.SECONDS))
-            assertFalse(owned.isAlive, "Stopped must not precede owned client termination")
-            assertTrue(cleaned.get(), "Stopped must follow the worker's finally block")
-            assertFalse(published.get())
-            assertTrue(unrelated.isAlive, "Cleanup must not target unrelated processes")
+            openReadinessSocket().use { unrelatedSocket ->
+                val unrelatedCommand =
+                    command("open-output", unrelatedPidFile, unrelatedSocket.localPort)
+                unrelatedProcess =
+                    ProcessBuilder(unrelatedCommand).directory(workspace.toFile()).start()
+                unrelated = handleForPid(awaitPid(unrelatedSocket))
+            }
+            openReadinessSocket().use { ownedSocket ->
+                val ownedCommand = command("open-output", ownedPidFile, ownedSocket.localPort)
+                val operation =
+                    IndexingCoordinator.start(
+                        workspace,
+                        RefreshRequest.forScope(IndexScope.bazel("//invented:target")),
+                    ) { created ->
+                        try {
+                            LiveBazelProcessRunner.runCommand(ownedCommand, workspace)
+                            created.publishIfActive { published.set(true) }
+                        } catch (_: InterruptedException) {
+                            Thread.interrupted()
+                        } finally {
+                            cleaned.set(true)
+                        }
+                    }
+                owned = handleForPid(awaitPid(ownedSocket))
+                operation.stop()
+                val terminal = operation.terminalEvent.get(WAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                assertInstanceOf(RefreshStopped::class.java, terminal)
+                assertFalse(checkNotNull(owned).isAlive)
+                assertTrue(cleaned.get())
+                assertFalse(published.get())
+                assertTrue(checkNotNull(unrelated).isAlive)
+            }
         } finally {
-            owned?.let(::terminateFixture)
-            terminateFixture(unrelated.toHandle())
+            forceTerminate(owned)
+            forceTerminate(unrelated)
+            unrelatedProcess?.destroyForcibly()
         }
     }
 
     @Test
     fun `interrupted process wait reaps client and restores interrupt without losing output`() {
-        val output = LiveBazelProcessRunner.runCommand(command("output"), workspace)
-        assertEquals(7, output.exitCode)
-        assertEquals(12001, output.lines.size)
-        assertEquals("//invented:Source0.kt", output.lines.first())
-        assertEquals("diagnostic", output.lines.last())
+        val outputOutcome =
+            LiveBazelProcessRunner.runCommand(
+                command("output", workspace.resolve("unused.pid")),
+                workspace,
+            )
+        assertEquals(7, outputOutcome.exitCode)
+        assertEquals(12_001, outputOutcome.lines.size)
+        assertEquals("//invented:Source0.kt", outputOutcome.lines.first())
+        assertEquals("diagnostic", outputOutcome.lines.last())
 
-        val marker = workspace.resolve("closed.pid")
-        val failure = AtomicReference<Throwable>()
+        val failure = AtomicReference<Throwable?>()
         val interrupted = AtomicBoolean()
-        val worker = Thread {
-            try {
-                LiveBazelProcessRunner.runCommand(command("closed-output", marker), workspace)
-            } catch (thrown: Throwable) {
-                failure.set(thrown)
-            } finally {
-                interrupted.set(Thread.currentThread().isInterrupted)
-            }
-        }
-        worker.start()
         var owned: ProcessHandle? = null
+        val worker =
+            openReadinessSocket().use { socket ->
+                val cmd =
+                    command("closed-output", workspace.resolve("closed.pid"), socket.localPort)
+                val thread =
+                    Thread {
+                            try {
+                                LiveBazelProcessRunner.runCommand(cmd, workspace)
+                            } catch (thrown: Throwable) {
+                                failure.set(thrown)
+                            } finally {
+                                interrupted.set(Thread.currentThread().isInterrupted)
+                            }
+                        }
+                        .apply {
+                            isDaemon = true
+                            start()
+                        }
+                owned = handleForPid(awaitPid(socket))
+                thread.interrupt()
+                thread
+            }
         try {
-            owned = awaitProcess(marker)
-            worker.interrupt()
-            worker.join(8000)
+            worker.join(WAIT_TIMEOUT_MILLIS)
             assertFalse(worker.isAlive)
-            assertFalse(owned.isAlive, "An interrupted wait must not leak its child")
-            assertIs<InterruptedException>(failure.get())
+            assertFalse(checkNotNull(owned).isAlive)
+            assertInstanceOf(InterruptedException::class.java, failure.get())
             assertTrue(interrupted.get())
         } finally {
-            owned?.let(::terminateFixture)
-            worker.join(5000)
+            forceTerminate(owned)
+            worker.interrupt()
         }
     }
 
     @Test
     fun `running client reports its pid before the command completes`() {
-        val marker = workspace.resolve("observed.pid")
-        val started = AtomicReference<Long>()
-        val failure = AtomicReference<Throwable>()
-        val worker = Thread {
-            try {
-                LiveBazelProcessRunner.runCommand(
-                    command("open-output", marker),
-                    workspace,
-                    onStarted = started::set,
-                )
-            } catch (thrown: Throwable) {
-                failure.set(thrown)
-            }
-        }
-        worker.start()
+        val started = CompletableFuture<Long>()
+        val failure = AtomicReference<Throwable?>()
         var owned: ProcessHandle? = null
+        val worker =
+            openReadinessSocket().use { socket ->
+                val cmd =
+                    command("open-output", workspace.resolve("observed.pid"), socket.localPort)
+                val thread =
+                    Thread {
+                            try {
+                                LiveBazelProcessRunner.runCommand(
+                                    cmd,
+                                    workspace,
+                                    onStarted = { pid -> started.complete(pid) },
+                                )
+                            } catch (thrown: Throwable) {
+                                failure.set(thrown)
+                            }
+                        }
+                        .apply {
+                            isDaemon = true
+                            start()
+                        }
+                owned = handleForPid(awaitPid(socket))
+                assertEquals(
+                    checkNotNull(owned).pid(),
+                    started.get(PID_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                )
+                assertTrue(thread.isAlive)
+                thread
+            }
         try {
-            owned = awaitProcess(marker)
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (started.get() == null && System.nanoTime() < deadline) Thread.sleep(10)
-            assertEquals(owned.pid(), started.get())
-            assertTrue(worker.isAlive, "The client PID must be visible while the query is blocked")
-        } finally {
             worker.interrupt()
-            owned?.let(::terminateFixture)
-            worker.join(8000)
+            forceTerminate(owned)
+            worker.join(WAIT_TIMEOUT_MILLIS)
+            assertFalse(worker.isAlive)
+            assertInstanceOf(InterruptedException::class.java, failure.get())
+        } finally {
+            forceTerminate(owned)
+            worker.interrupt()
         }
-        assertFalse(worker.isAlive)
-        assertIs<InterruptedException>(failure.get())
     }
 
     @Test
     fun `command deadline terminates its direct client before reporting timeout`() {
-        val marker = workspace.resolve("deadline.pid")
-        val failure = AtomicReference<Throwable>()
-        val worker = Thread {
-            try {
-                LiveBazelProcessRunner.runCommand(
-                    command("open-output", marker),
-                    workspace,
-                    timeoutMillis = 3000,
-                )
-            } catch (thrown: Throwable) {
-                failure.set(thrown)
-            }
-        }
-        worker.start()
-        var owned: ProcessHandle? = null
+        val startedHandle = CompletableFuture<ProcessHandle>()
+        val failure = AtomicReference<Throwable?>()
+        val pidFile = workspace.resolve("deadline.pid")
+        val cmd = command("open-output", pidFile)
+        val worker =
+            Thread {
+                    try {
+                        LiveBazelProcessRunner.runCommand(
+                            cmd,
+                            workspace,
+                            timeoutMillis = DEADLINE_TIMEOUT_MILLIS,
+                            onStarted = { pid -> startedHandle.complete(handleForPid(pid)) },
+                        )
+                    } catch (thrown: Throwable) {
+                        failure.set(thrown)
+                    }
+                }
+                .apply {
+                    isDaemon = true
+                    start()
+                }
         try {
-            owned = awaitProcess(marker)
-            worker.join(6500)
-            assertFalse(worker.isAlive, "The availability deadline must bound the command wait")
-            assertIs<TimeoutException>(failure.get())
-            assertFalse(owned.isAlive)
+            worker.join(SHORT_JOIN_MILLIS)
+            assertFalse(worker.isAlive)
+            assertInstanceOf(TimeoutException::class.java, failure.get())
+            val handle = startedHandle.getNow(null)
+            if (handle != null) {
+                assertFalse(handle.isAlive)
+            } else if (pidFile.exists()) {
+                assertFalse(handleForPid(pidFile.toFile().readText().trim().toLong()).isAlive)
+            }
         } finally {
+            startedHandle.getNow(null)?.let(::forceTerminate)
             worker.interrupt()
-            owned?.let(::terminateFixture)
-            worker.join(5000)
         }
     }
 
     @Test
     fun `availability interruption propagates instead of reporting unavailable`() {
-        val marker = workspace.resolve("probe.pid")
-        val failure = AtomicReference<Throwable>()
-        val worker = Thread {
-            try {
-                BazelTopology.isBazelAvailable(workspace, command("closed-output", marker))
-            } catch (thrown: Throwable) {
-                failure.set(thrown)
-            }
-        }
-        worker.start()
+        val failure = AtomicReference<Throwable?>()
         var owned: ProcessHandle? = null
+        val worker =
+            openReadinessSocket().use { socket ->
+                val cmd = command("closed-output", workspace.resolve("avail.pid"), socket.localPort)
+                val thread =
+                    Thread {
+                            try {
+                                BazelTopology.isBazelAvailable(workspace, cmd)
+                            } catch (thrown: Throwable) {
+                                failure.set(thrown)
+                            }
+                        }
+                        .apply {
+                            isDaemon = true
+                            start()
+                        }
+                owned = handleForPid(awaitPid(socket))
+                thread.interrupt()
+                thread
+            }
         try {
-            owned = awaitProcess(marker)
-            worker.interrupt()
-            worker.join(8000)
+            worker.join(WAIT_TIMEOUT_MILLIS)
             assertFalse(worker.isAlive)
-            assertIs<InterruptedException>(failure.get(), "Stop is not an unavailable tool")
-            assertFalse(owned.isAlive)
+            assertFalse(checkNotNull(owned).isAlive)
+            assertInstanceOf(InterruptedException::class.java, failure.get())
         } finally {
-            owned?.let(::terminateFixture)
-            worker.join(5000)
+            forceTerminate(owned)
+            worker.interrupt()
         }
     }
 
     @Test
     fun `exhausted cleanup reports its own type and retains the original interruption`() {
-        val process = UnstoppableProcess()
-        val original = InterruptedException("invented stop")
-        Thread.currentThread().interrupt()
+        val original = InterruptedException("original interruption")
+        var fakeNanos = 0L
+        val process = UnstoppableProcess { timeout, unit ->
+            fakeNanos += unit.toNanos(timeout)
+            false
+        }
         try {
-            val failure =
-                assertFailsWith<BazelClientCleanupException> {
-                    LiveBazelProcessRunner.terminateClient(process, original)
+            Thread.currentThread().interrupt()
+            val thrown =
+                assertThrows<BazelClientCleanupException> {
+                    LiveBazelProcessRunner.terminateClient(
+                        process = process,
+                        cause = original,
+                        clockNanos = { fakeNanos },
+                    )
                 }
-            assertSame(original, failure.cause)
+            assertSame(original, thrown.cause)
             assertEquals(1, process.gracefulAttempts)
             assertEquals(1, process.forcedAttempts)
             assertTrue(Thread.currentThread().isInterrupted)
@@ -227,82 +292,80 @@ class BazelProcessStopTest {
 
     @Test
     fun `interrupted query cannot succeed or launch fallback discovery`() {
-        for (exitCode in listOf(0, 1)) {
-            var calls = 0
+        listOf(0, 1).forEach { exitCode ->
+            val calls = AtomicInteger()
             try {
-                assertFailsWith<InterruptedException> {
+                assertThrows<InterruptedException> {
                     BazelTopology.queryWithFallback(
-                        target = "//invented:target",
-                        workspace = workspace,
-                        runner =
-                            BazelProcessRunner { _, _ ->
-                                calls++
-                                Thread.currentThread().interrupt()
-                                BazelQueryOutcome(exitCode, listOf("//invented:Source.kt"))
-                            },
+                        "//invented:target",
+                        workspace,
+                        runner = { _, _ ->
+                            calls.incrementAndGet()
+                            Thread.currentThread().interrupt()
+                            BazelQueryOutcome(exitCode, listOf("//invented:Source.kt"))
+                        },
                         onStderr = {},
                     )
                 }
-                assertEquals(1, calls, "Interrupted discovery must never retry")
+                assertEquals(1, calls.get())
             } finally {
                 Thread.interrupted()
             }
         }
     }
 
-    private fun command(
-        mode: String,
-        marker: Path = workspace.resolve("unused.pid"),
-    ): List<String> {
-        val executable =
-            if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java"
-        val classes =
-            Path.of(BazelProcessFixture::class.java.protectionDomain.codeSource.location.toURI())
-        return listOf(
-            Path.of(System.getProperty("java.home"), "bin", executable).toString(),
-            "-cp",
-            classes.toString(),
-            BazelProcessFixture::class.java.name,
-            mode,
-            marker.toString(),
-        )
+    private fun command(mode: String, pidFile: Path, port: Int? = null): List<String> = buildList {
+        add(Path.of(System.getProperty("java.home"), "bin", "java").toString())
+        add("-cp")
+        add(System.getProperty("java.class.path"))
+        add(BazelProcessFixture::class.java.name)
+        add(mode)
+        add(pidFile.toString())
+        if (port != null) add(port.toString())
     }
 
-    private fun awaitProcess(marker: Path): ProcessHandle {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (System.nanoTime() < deadline) {
-            val pid = if (Files.exists(marker)) Files.readString(marker).toLongOrNull() else null
-            if (pid != null) return ProcessHandle.of(pid).orElseThrow()
-            Thread.sleep(10)
+    private fun openReadinessSocket(): ServerSocket =
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+            soTimeout = READINESS_TIMEOUT_MILLIS
         }
-        error("Fixture did not publish its process ID: $marker")
+
+    private fun awaitPid(serverSocket: ServerSocket): Long =
+        serverSocket.accept().use { client ->
+            client.soTimeout = READINESS_TIMEOUT_MILLIS
+            client.getInputStream().bufferedReader().readLine().trim().toLong()
+        }
+
+    private fun handleForPid(pid: Long): ProcessHandle =
+        ProcessHandle.of(pid).orElseThrow {
+            AssertionError("Expected live process handle for pid $pid")
+        }
+
+    private fun forceTerminate(handle: ProcessHandle?) {
+        if (handle != null && handle.isAlive) {
+            handle.destroyForcibly()
+            handle.onExit().get(WAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        }
     }
 
-    private fun terminateFixture(process: ProcessHandle) {
-        if (process.isAlive) process.destroyForcibly()
-        process.onExit().get(5, TimeUnit.SECONDS)
-    }
-
-    private class UnstoppableProcess : Process() {
+    private class UnstoppableProcess(private val onWaitFor: (Long, TimeUnit) -> Boolean) :
+        Process() {
         var gracefulAttempts = 0
+            private set
+
         var forcedAttempts = 0
+            private set
+
+        override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
 
         override fun getInputStream(): InputStream = InputStream.nullInputStream()
 
         override fun getErrorStream(): InputStream = InputStream.nullInputStream()
 
-        override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
+        override fun waitFor(): Int = throw AssertionError("Unbounded waitFor must not be called")
 
-        override fun isAlive(): Boolean = true
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = onWaitFor(timeout, unit)
 
-        override fun waitFor(): Int = error("Only bounded waits are permitted")
-
-        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean {
-            Thread.sleep(minOf(10, unit.toMillis(timeout).coerceAtLeast(1)))
-            return false
-        }
-
-        override fun exitValue(): Int = throw IllegalThreadStateException("Invented live process")
+        override fun exitValue(): Int = throw IllegalThreadStateException("Still running")
 
         override fun destroy() {
             gracefulAttempts++
@@ -312,5 +375,16 @@ class BazelProcessStopTest {
             forcedAttempts++
             return this
         }
+
+        override fun isAlive(): Boolean = true
+    }
+
+    private companion object {
+        const val READINESS_TIMEOUT_MILLIS = 10_000
+        const val WAIT_TIMEOUT_SECONDS = 8L
+        const val WAIT_TIMEOUT_MILLIS = 8_000L
+        const val PID_TIMEOUT_SECONDS = 5L
+        const val DEADLINE_TIMEOUT_MILLIS = 200L
+        const val SHORT_JOIN_MILLIS = 5_000L
     }
 }

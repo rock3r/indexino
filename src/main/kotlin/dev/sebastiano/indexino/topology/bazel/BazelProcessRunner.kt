@@ -82,22 +82,33 @@ internal object LiveBazelProcessRunner : BazelProcessRunner {
         }
     }
 
-    internal fun terminateClient(process: Process, cause: Throwable? = null) {
+    internal fun terminateClient(
+        process: Process,
+        cause: Throwable? = null,
+        exitWaitNanos: Long = CLIENT_EXIT_WAIT_NANOS,
+        clockNanos: () -> Long = System::nanoTime,
+    ) {
         // Never traverse descendants: a newly started Bazel server is shared, not refresh-owned.
         if (!process.isAlive) return
         process.destroy()
-        if (!awaitExitUninterruptibly(process)) {
+        if (!awaitExitUninterruptibly(process, exitWaitNanos, clockNanos)) {
             process.destroyForcibly()
-            if (!awaitExitUninterruptibly(process)) throw BazelClientCleanupException(cause)
+            if (!awaitExitUninterruptibly(process, exitWaitNanos, clockNanos)) {
+                throw BazelClientCleanupException(cause)
+            }
         }
     }
 
-    private fun awaitExitUninterruptibly(process: Process): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+    private fun awaitExitUninterruptibly(
+        process: Process,
+        exitWaitNanos: Long,
+        clockNanos: () -> Long,
+    ): Boolean {
+        val deadline = clockNanos() + exitWaitNanos
         var interrupted = Thread.interrupted()
         try {
             while (process.isAlive) {
-                val remaining = deadline - System.nanoTime()
+                val remaining = deadline - clockNanos()
                 if (remaining <= 0) return false
                 try {
                     if (process.waitFor(remaining, TimeUnit.NANOSECONDS)) return true
@@ -110,6 +121,8 @@ internal object LiveBazelProcessRunner : BazelProcessRunner {
             if (interrupted) Thread.currentThread().interrupt()
         }
     }
+
+    private val CLIENT_EXIT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(2)
 }
 
 internal fun checkBazelInterrupted() {

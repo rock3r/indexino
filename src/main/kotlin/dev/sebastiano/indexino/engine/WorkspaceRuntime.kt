@@ -6,6 +6,7 @@ import dev.sebastiano.indexino.api.InProcessCacheLayout
 import dev.sebastiano.indexino.api.IndexScope
 import dev.sebastiano.indexino.api.Indexino
 import dev.sebastiano.indexino.api.IndexinoConfiguration
+import dev.sebastiano.indexino.api.RefreshHandle
 import dev.sebastiano.indexino.api.RefreshRequest
 import dev.sebastiano.indexino.api.RuntimeAttachMode
 import dev.sebastiano.indexino.core.cache.WorkspaceGenerationManifestStore
@@ -24,11 +25,15 @@ private constructor(
     private val owner: Indexino,
     private val workspaceFileKey: String?,
     internal val autoRefreshMode: AutoRefreshMode,
+    private val livenessProbeIntervalMillis: Long,
+    private val onRefreshStarted: (RefreshRequest, RefreshHandle, Boolean) -> Unit,
+    private val onWorkspaceLost: () -> Unit,
 ) : AutoCloseable {
     private lateinit var autoRefreshController: AutoRefreshController
     private val refreshDispatcher =
         RuntimeRefreshDispatcher(owner) { request, handle, automatic ->
             autoRefreshController.onRefreshStarted(request, handle, automatic)
+            onRefreshStarted(request, handle, automatic)
         }
     private val snapshotDispatcher =
         RuntimeSnapshotDispatcher(
@@ -122,7 +127,7 @@ private constructor(
                                     handleWorkspaceLoss()
                                     return@Thread
                                 }
-                                Thread.sleep(LIVENESS_PROBE_INTERVAL_MILLIS)
+                                Thread.sleep(livenessProbeIntervalMillis)
                             }
                         } catch (_: InterruptedException) {
                             // Runtime shutdown interrupts the liveness probe.
@@ -154,7 +159,11 @@ private constructor(
                 workspace,
                 workspaceFileKey,
             )
-            close()
+            try {
+                close()
+            } finally {
+                onWorkspaceLost()
+            }
         }
     }
 
@@ -165,10 +174,20 @@ private constructor(
         @Volatile internal var maxWatchedDirectoriesForTests: Int? = null
         @Volatile internal var reconciliationIntervalMillisForTests: Long? = null
 
+        @Suppress("LongParameterList")
         fun start(
             workspace: Path,
             cacheRoot: Path,
             autoRefreshMode: AutoRefreshMode = AutoRefreshMode.ENABLED,
+            maxWatchedDirectories: Int = maxWatchedDirectoriesForTests ?: Int.MAX_VALUE,
+            reconciliationIntervalMillis: Long =
+                reconciliationIntervalMillisForTests ?: DEFAULT_RECONCILIATION_INTERVAL_MILLIS,
+            debounceMillis: Long = AutoRefreshController.DEFAULT_DEBOUNCE_MILLIS,
+            livenessProbeIntervalMillis: Long = LIVENESS_PROBE_INTERVAL_MILLIS,
+            onScopeDirtied: (RefreshRequest) -> Unit = {},
+            onRefreshStarted: (RefreshRequest, RefreshHandle, Boolean) -> Unit = { _, _, _ -> },
+            onSessionDisconnected: () -> Unit = {},
+            onWorkspaceLost: () -> Unit = {},
         ): WorkspaceRuntime {
             val canonicalWorkspace = workspace.toRealPath()
             val owner =
@@ -190,14 +209,17 @@ private constructor(
                     owner,
                     workspaceFileKey,
                     autoRefreshMode,
+                    livenessProbeIntervalMillis,
+                    onRefreshStarted,
+                    onWorkspaceLost,
                 )
             runtime.autoRefreshController =
                 AutoRefreshController(
                     canonicalWorkspace,
                     autoRefreshMode,
                     runtime.refreshDispatcher::refreshAutomatic,
-                    maxWatchedDirectoriesForTests ?: Int.MAX_VALUE,
-                    reconciliationIntervalMillisForTests ?: DEFAULT_RECONCILIATION_INTERVAL_MILLIS,
+                    maxWatchedDirectories,
+                    reconciliationIntervalMillis,
                     topologyProvider = owner::topologyForWatch,
                     refreshWithTopology = {
                         request,
@@ -216,6 +238,8 @@ private constructor(
                         )
                     },
                     tentativeParentHint = owner::tentativeParentHint,
+                    debounceMillis = debounceMillis,
+                    onScopeDirtied = onScopeDirtied,
                 )
             owner.onSourcesResolvedForRuntime = runtime.autoRefreshController::register
             owner.onNativeFenceForRuntime = runtime.autoRefreshController::beforeDiscoveryFence
@@ -230,7 +254,10 @@ private constructor(
                     workspace = canonicalWorkspace,
                     autoRefreshMode = autoRefreshMode,
                     sessionCommandHandler = runtime::dispatch,
-                    sessionDisconnected = runtime.snapshotDispatcher::releaseSession,
+                    sessionDisconnected = { session ->
+                        runtime.snapshotDispatcher.releaseSession(session)
+                        onSessionDisconnected()
+                    },
                 )
             if (start is RuntimeDaemonStart.Owned) {
                 RuntimeTombstoneStore.acknowledge(

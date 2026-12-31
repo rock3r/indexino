@@ -1,5 +1,9 @@
 package dev.sebastiano.indexino.topology.bazel;
 
+import java.io.OutputStreamWriter;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -17,7 +21,21 @@ public final class BazelProcessFixture {
             System.out.close();
             System.err.close();
         }
-        Files.writeString(Path.of(args[1]), Long.toString(ProcessHandle.current().pid()));
+        String pid = Long.toString(ProcessHandle.current().pid());
+        if (args.length >= 2) {
+            Files.writeString(Path.of(args[1]), pid);
+        }
+        if (args.length >= 3) {
+            int port = Integer.parseInt(args[2]);
+            try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port);
+                    OutputStreamWriter writer =
+                            new OutputStreamWriter(
+                                    socket.getOutputStream(), StandardCharsets.UTF_8)) {
+                writer.write(pid);
+                writer.write('\n');
+                writer.flush();
+            }
+        }
         Thread.sleep(120000);
     }
 }
