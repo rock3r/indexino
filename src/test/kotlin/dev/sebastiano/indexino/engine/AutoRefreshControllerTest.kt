@@ -5,7 +5,6 @@ import dev.sebastiano.indexino.api.FreshnessPolicy
 import dev.sebastiano.indexino.api.IndexChanges
 import dev.sebastiano.indexino.api.IndexScope
 import dev.sebastiano.indexino.api.RefreshHandle
-import dev.sebastiano.indexino.api.RefreshOutcome
 import dev.sebastiano.indexino.api.RefreshRequest
 import dev.sebastiano.indexino.api.RefreshResult
 import dev.sebastiano.indexino.api.SnapshotFreshness
@@ -19,1217 +18,965 @@ import dev.sebastiano.indexino.producer.IndexedSource
 import dev.sebastiano.indexino.topology.TopologyResult
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 
 @OptIn(IndexinoInternalApi::class)
+@Suppress("TooManyFunctions")
 class AutoRefreshControllerTest {
+    @TempDir lateinit var tempDir: Path
+
     @Test
     fun `native startup failure falls back to directory watches`() {
-        val workspace = Files.createTempDirectory("indexino-native-startup-")
+        val workspace = createWorkspace("startup-fallback")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        try {
-            AutoRefreshController(
-                    workspace,
-                    AutoRefreshMode.DISABLED,
-                    refresh = {},
-                    nativeWorkspaceWatcher = { _, _, _ -> error("fake native startup failure") },
-                )
-                .use { controller ->
-                    controller.register(request, emptyList(), listOf(workspace))
-                    assertTrue(workspace in controller.polledDirectoriesForTests())
-                }
-        } finally {
-            workspace.toFile().deleteRecursively()
-        }
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
+                refresh = {},
+                nativeWorkspaceWatcher = { _, _, _ -> error("fake native startup failure") },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
+            )
+            .use { controller ->
+                controller.register(request, emptyList(), listOf(workspace))
+                assertTrue(workspace in controller.polledDirectoriesForTests())
+            }
     }
 
     @Test
     fun `repo scope watches manifest includes and local manifests for topology changes`() {
-        val workspace = Files.createTempDirectory("indexino-repo-manifest-watch-").toRealPath()
-        val manifestRoot = workspace.resolve(".repo")
-        val included = manifestRoot.resolve("manifests/projects.xml")
-        val local = manifestRoot.resolve("local_manifests")
-        val source = workspace.resolve("app/src/main/kotlin/Panel.kt")
-        Files.createDirectories(included.parent)
-        Files.createDirectories(local)
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
-        Files.writeString(included, "<manifest><project name=\"app\" path=\"app\"/></manifest>")
-        Files.writeString(
-            manifestRoot.resolve("manifest.xml"),
+        val workspace = createWorkspace("repo-watches")
+        val manifestsDir = workspace.resolve(".repo/manifests")
+        val localManifestsDir = workspace.resolve(".repo/local_manifests")
+        Files.createDirectories(manifestsDir)
+        Files.createDirectories(localManifestsDir)
+        writeFile(
+            manifestsDir.resolve("projects.xml"),
+            "<manifest><project name=\"app\" path=\"app\"/></manifest>",
+        )
+        writeFile(
+            workspace.resolve(".repo/manifest.xml"),
             "<manifest><include name=\"manifests/projects.xml\"/></manifest>",
         )
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.repo())
-        try {
-            AutoRefreshController(workspace, AutoRefreshMode.DISABLED, refresh = {}).use {
-                controller ->
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
+                refresh = {},
+                nativeWorkspaceWatcher = { _, _, _ -> error("force fallback") },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
+            )
+            .use { controller ->
                 controller.register(
                     request,
-                    listOf(IndexedSource.workspace(workspace, "app/src/main/kotlin/Panel.kt")),
+                    listOf(
+                        IndexedSource.workspace(workspace, workspace.relativize(source).toString())
+                    ),
+                    listOf(workspace),
                 )
                 val watched = controller.directoriesForTests(request)
-                assertTrue(manifestRoot in watched, "Manifest replacement must invalidate topology")
-                assertTrue(
-                    included.parent in watched,
-                    "Included manifest edits must invalidate topology",
-                )
-                assertTrue(local in watched, "New local manifests must invalidate topology")
+                assertTrue(workspace.resolve(".repo") in watched)
+                assertTrue(manifestsDir in watched)
+                assertTrue(localManifestsDir in watched)
             }
-        } finally {
-            workspace.toFile().deleteRecursively()
-        }
     }
 
     @Test
     fun `dead native worker loses coverage and installs fallback keys`() {
-        val workspace = Files.createTempDirectory("indexino-native-death-")
+        val workspace = createWorkspace("dead-native")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val native =
-            object : NativeWorkspaceWatcher {
-                @Volatile override var isAlive = true
-
-                override fun close() {
-                    isAlive = false
-                }
+        val native = FakeNativeWatcher()
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
+                refresh = {},
+                reconciliationIntervalMillis = 10L,
+                nativeWorkspaceWatcher = { _, _, _ -> native },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
+            )
+            .use { controller ->
+                controller.register(request, emptyList(), listOf(workspace))
+                assertTrue(controller.polledDirectoriesForTests().isEmpty())
+                native.alive = false
+                scheduler.advanceByMillis(10L)
+                assertTrue(workspace in controller.polledDirectoriesForTests())
+                assertTrue(controller.dirtyEpochForTests(request) > 0L)
             }
-        try {
-            AutoRefreshController(
-                    workspace,
-                    AutoRefreshMode.DISABLED,
-                    refresh = {},
-                    reconciliationIntervalMillis = 10,
-                    nativeWorkspaceWatcher = { _, _, _ -> native },
-                )
-                .use { controller ->
-                    controller.register(request, emptyList(), listOf(workspace))
-                    assertTrue(controller.polledDirectoriesForTests().isEmpty())
-                    native.isAlive = false
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                    while (
-                        workspace !in controller.polledDirectoriesForTests() &&
-                            System.nanoTime() < deadline
-                    ) {
-                        Thread.sleep(10)
-                    }
-                    assertTrue(
-                        workspace in controller.polledDirectoriesForTests(),
-                        "Dead native coverage needs fallback",
-                    )
-                    assertTrue(
-                        controller.dirtyEpochForTests(request) > 0,
-                        "Loss must force full reconciliation",
-                    )
-                }
-        } finally {
-            workspace.toFile().deleteRecursively()
-        }
     }
 
     @Test
     fun `explicit refresh coalescing with pending automatic launch retains the edit`() {
-        val workspace = Files.createTempDirectory("indexino-coalesced-refresh-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("coalesce-explicit")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val scheduler = FakeAutoRefreshScheduler()
         val explicitResult = CompletableFuture<RefreshResult>()
-        val autoDispatched = CountDownLatch(1)
+        val launches = AtomicInteger()
         val successor = CountDownLatch(1)
         lateinit var controller: AutoRefreshController
         controller =
             AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = {
-                    if (autoDispatched.count == 1L) {
-                        autoDispatched.countDown()
-                        val id = RefreshId.of("explicit")
-                        controller.onRefreshStarted(
-                            request,
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { received ->
+                    if (launches.incrementAndGet() == 1) {
+                        val handle =
                             RefreshHandle.inFlight(
-                                id,
+                                RefreshId.of("explicit"),
                                 explicitResult,
                                 CompletableFuture(),
-                                stopAction = {},
-                            ),
-                            automatic = false,
-                        )
-                        controller.onRefreshStarted(
-                            request,
-                            RefreshHandle.inFlight(
-                                id,
-                                explicitResult,
-                                CompletableFuture(),
-                                stopAction = {},
-                            ),
-                            automatic = true,
-                        )
-                    } else successor.countDown()
+                                {},
+                            )
+                        controller.onRefreshStarted(received, handle, automatic = false)
+                        controller.onRefreshStarted(received, handle, automatic = true)
+                    } else {
+                        successor.countDown()
+                    }
                 },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            assertTrue(autoDispatched.await(5, TimeUnit.SECONDS))
+        controller.use {
+            it.register(request, listOf(indexed(workspace, source)))
+            it.onPathChangedForTests(source)
+            scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+            assertEquals(1, launches.get())
+            val before = scheduler.immediateSubmitted()
             explicitResult.complete(successfulResult(request, RefreshId.of("explicit")))
-            assertTrue(
-                successor.await(5, TimeUnit.SECONDS),
-                "The coalesced worker may predate the edit",
-            )
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
+            scheduler.awaitAndDrainImmediate(before + 1)
+            scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+            assertTrue(successor.await(WAIT_SECONDS, TimeUnit.SECONDS))
+            assertEquals(2, launches.get())
         }
     }
 
     @Test
     fun `source event between watch arming and handle registration retains successor`() {
-        val workspace = Files.createTempDirectory("indexino-arming-gap-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("arming-gap")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val scheduler = FakeAutoRefreshScheduler()
         val successor = CountDownLatch(1)
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
                 refresh = { successor.countDown() },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            val id = RefreshId.of("arming-gap")
-            controller.onRefreshStarted(
-                request,
-                RefreshHandle.inFlight(
-                    id,
-                    CompletableFuture.completedFuture(successfulResult(request, id)),
-                    CompletableFuture(),
-                    stopAction = {},
-                ),
-            )
-            assertTrue(
-                successor.await(5, TimeUnit.SECONDS),
-                "An edit after arming must be reconciled",
-            )
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, listOf(indexed(workspace, source)))
+                controller.onPathChangedForTests(source)
+                val before = scheduler.immediateSubmitted()
+                val id = RefreshId.of("arming-gap")
+                controller.onRefreshStarted(
+                    request,
+                    RefreshHandle(id, successfulResult(request, id)),
+                )
+                scheduler.awaitAndDrainImmediate(before + 1)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertTrue(successor.await(WAIT_SECONDS, TimeUnit.SECONDS))
+            }
     }
 
     @Test
     fun `successful explicit refresh drops hints only when no newer edit exists`() {
-        for (newerEdit in listOf(false, true)) {
-            val workspace = Files.createTempDirectory("indexino-explicit-hints-")
-            val directory = workspace.resolve("src/main/kotlin")
-            Files.createDirectories(directory)
-            val first = directory.resolve("First.kt")
-            val second = directory.resolve("Second.kt")
-            val last = directory.resolve("Last.kt")
-            listOf(first, second, last).forEach { Files.writeString(it, "class ${it.fileName}") }
+        listOf(false, true).forEach { newerEdit ->
+            val workspace = createWorkspace("explicit-hints-$newerEdit")
+            val dir = workspace.resolve("app/src/main/kotlin")
+            val first = writeFile(dir.resolve("First.kt"), "class First\n")
+            val second = writeFile(dir.resolve("Second.kt"), "class Second\n")
+            val last = writeFile(dir.resolve("Last.kt"), "class Last\n")
+            val sources = listOf(first, second, last).map { indexed(workspace, it) }
+            val topology = topologyFor(sources)
             val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-            val sources =
-                listOf("First.kt", "Second.kt", "Last.kt").map {
-                    IndexedSource.workspace(workspace, "src/main/kotlin/$it")
-                }
-            val topology =
-                TopologyResult(
-                    sources.map { "src/main/kotlin/${it.path.substringAfterLast('/')}" },
-                    topology = "gradle",
-                    includeDeps = false,
-                    scope = ":app",
-                )
+            val scheduler = FakeAutoRefreshScheduler()
             val hints = CopyOnWriteArrayList<Set<Path>>()
-            val dispatched = CountDownLatch(1)
-            val result = CompletableFuture<RefreshResult>()
-            val controller =
-                AutoRefreshController(
-                    workspace,
-                    AutoRefreshMode.ENABLED,
-                    refresh = { dispatched.countDown() },
+            val resultFuture = CompletableFuture<RefreshResult>()
+            AutoRefreshController(
+                    workspace = workspace,
+                    mode = AutoRefreshMode.ENABLED,
+                    refresh = {},
                     topologyProvider = { topology },
-                    refreshWithTopology = { _, _, paths, _, _, _ ->
-                        hints += paths
-                        dispatched.countDown()
-                    },
-                    nativeWorkspaceWatcher = { _, _, _ -> TestNativeWatcher() },
+                    refreshWithTopology = { _, _, paths, _, _, _ -> hints.add(paths) },
+                    nativeWorkspaceWatcher = { _, _, _ -> FakeNativeWatcher() },
+                    clockNanos = scheduler::nowNanos,
+                    scheduler = scheduler,
                 )
-            try {
-                controller.register(request, sources)
-                controller.onPathChangedForTests(first)
-                controller.onPathChangedForTests(second)
-                // Full source capture starts after registration and covers these two events.
-                controller.register(request, sources)
-                val id = RefreshId.of("explicit-covered")
-                controller.onRefreshStarted(
-                    request,
-                    RefreshHandle.inFlight(id, result, CompletableFuture(), stopAction = {}),
-                    automatic = false,
-                )
-                if (newerEdit) controller.onPathChangedForTests(last)
-                result.complete(successfulResult(request, id))
-                if (!newerEdit) {
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                    while (
-                        controller.freshness(FreshnessPolicy.AWAIT_CURRENT) !=
-                            SnapshotFreshness.CURRENT && System.nanoTime() < deadline
-                    ) Thread.sleep(10)
-                    assertEquals(
-                        SnapshotFreshness.CURRENT,
-                        controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-                    )
-                    controller.onPathChangedForTests(last)
+                .use { controller ->
+                    controller.register(request, sources, listOf(workspace))
+                    controller.onPathChangedForTests(first)
+                    controller.onPathChangedForTests(second)
+                    controller.register(request, sources, listOf(workspace))
+                    val handle =
+                        RefreshHandle.inFlight(
+                            RefreshId.of("explicit"),
+                            resultFuture,
+                            CompletableFuture(),
+                            {},
+                        )
+                    controller.onRefreshStarted(request, handle, automatic = false)
+                    if (newerEdit) controller.onPathChangedForTests(last)
+                    val before = scheduler.immediateSubmitted()
+                    resultFuture.complete(successfulResult(request, handle.id))
+                    scheduler.awaitAndDrainImmediate(before + 1)
+                    if (!newerEdit) {
+                        assertEquals(
+                            SnapshotFreshness.CURRENT,
+                            controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                        )
+                        controller.onPathChangedForTests(last)
+                    }
+                    scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                    assertEquals(1, hints.size)
+                    if (newerEdit) {
+                        assertTrue(last in hints.single())
+                    } else {
+                        assertEquals(setOf(last), hints.single())
+                    }
                 }
-                assertTrue(dispatched.await(5, TimeUnit.SECONDS))
-                assertEquals(1, hints.size)
-                if (newerEdit) assertTrue(last in hints.single())
-                else assertEquals(setOf(last), hints.single())
-            } finally {
-                controller.close()
-                workspace.toFile().deleteRecursively()
-            }
         }
     }
 
     @Test
     fun `full capture after handle registration covers earlier hints but not later edits`() {
-        for (newerPath in listOf(null, "Last.kt", "First.kt", "BUILD.bazel")) {
-            val workspace = Files.createTempDirectory("indexino-active-capture-")
-            val directory = workspace.resolve("src/main/kotlin")
-            Files.createDirectories(directory)
-            val first = directory.resolve("First.kt")
-            val second = directory.resolve("Second.kt")
-            val last = directory.resolve("Last.kt")
-            listOf(first, second, last).forEach { Files.writeString(it, "class Panel") }
-            val buildFile = workspace.resolve("BUILD.bazel")
-            Files.writeString(buildFile, "")
+        listOf(null, "Last.kt", "First.kt", "BUILD.bazel").forEach { newerPath ->
+            val workspace = createWorkspace("full-capture-${newerPath ?: "none"}")
+            val dir = workspace.resolve("app/src/main/kotlin")
+            val first = writeFile(dir.resolve("First.kt"), "class First\n")
+            val second = writeFile(dir.resolve("Second.kt"), "class Second\n")
+            val last = writeFile(dir.resolve("Last.kt"), "class Last\n")
+            val buildFile = writeFile(workspace.resolve("BUILD.bazel"), "# build\n")
+            val sources = listOf(first, second, last).map { indexed(workspace, it) }
+            val topology = topologyFor(sources)
             val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-            val sources =
-                listOf("First.kt", "Second.kt", "Last.kt").map {
-                    IndexedSource.workspace(workspace, "src/main/kotlin/$it")
-                }
-            val topology =
-                TopologyResult(
-                    sources.map { it.path },
-                    topology = "gradle",
-                    includeDeps = false,
-                    scope = ":app",
-                )
-            val hinted = CopyOnWriteArrayList<Set<Path>>()
-            val successor = CountDownLatch(1)
+            val scheduler = FakeAutoRefreshScheduler()
             val full = AtomicInteger()
-            val result = CompletableFuture<RefreshResult>()
-            val controller =
-                AutoRefreshController(
-                    workspace,
-                    AutoRefreshMode.ENABLED,
-                    refresh = {
-                        full.incrementAndGet()
-                        successor.countDown()
-                    },
+            val hinted = CopyOnWriteArrayList<Set<Path>>()
+            val resultFuture = CompletableFuture<RefreshResult>()
+            AutoRefreshController(
+                    workspace = workspace,
+                    mode = AutoRefreshMode.ENABLED,
+                    refresh = { full.incrementAndGet() },
                     topologyProvider = { topology },
-                    refreshWithTopology = { _, _, paths, _, _, _ ->
-                        hinted += paths
-                        successor.countDown()
-                    },
-                    nativeWorkspaceWatcher = { _, _, _ -> TestNativeWatcher() },
+                    refreshWithTopology = { _, _, paths, _, _, _ -> hinted.add(paths) },
+                    nativeWorkspaceWatcher = { _, _, _ -> FakeNativeWatcher() },
+                    clockNanos = scheduler::nowNanos,
+                    scheduler = scheduler,
                 )
-            try {
-                controller.register(request, sources)
-                val id = RefreshId.of("active-capture")
-                controller.onRefreshStarted(
-                    request,
-                    RefreshHandle.inFlight(id, result, CompletableFuture(), stopAction = {}),
-                    automatic = false,
-                )
-                controller.onPathChangedForTests(first)
-                controller.onPathChangedForTests(second)
-                // This callback precedes the actual full source capture in IndexBuildRunner.
-                controller.register(request, sources)
-                if (newerPath != null)
-                    controller.onPathChangedForTests(
-                        if (newerPath == "BUILD.bazel") buildFile else directory.resolve(newerPath)
-                    )
-                result.complete(successfulResult(request, id))
-                if (newerPath == null) {
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                    while (
-                        controller.freshness(FreshnessPolicy.AWAIT_CURRENT) !=
-                            SnapshotFreshness.CURRENT && System.nanoTime() < deadline
-                    ) Thread.sleep(10)
-                    assertEquals(
-                        SnapshotFreshness.CURRENT,
-                        controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-                    )
-                    controller.onPathChangedForTests(last)
+                .use { controller ->
+                    controller.register(request, sources, listOf(workspace))
+                    val handle =
+                        RefreshHandle.inFlight(
+                            RefreshId.of("explicit"),
+                            resultFuture,
+                            CompletableFuture(),
+                            {},
+                        )
+                    controller.onRefreshStarted(request, handle, automatic = false)
+                    controller.onPathChangedForTests(first)
+                    controller.onPathChangedForTests(second)
+                    controller.register(request, sources, listOf(workspace))
+                    if (newerPath != null) {
+                        val changed =
+                            if (newerPath == "BUILD.bazel") buildFile else dir.resolve(newerPath)
+                        controller.onPathChangedForTests(changed)
+                    }
+                    val before = scheduler.immediateSubmitted()
+                    resultFuture.complete(successfulResult(request, handle.id))
+                    scheduler.awaitAndDrainImmediate(before + 1)
+                    if (newerPath == null) {
+                        assertEquals(
+                            SnapshotFreshness.CURRENT,
+                            controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                        )
+                        controller.onPathChangedForTests(last)
+                    }
+                    scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                    if (newerPath == "BUILD.bazel") {
+                        assertEquals(1, full.get())
+                        assertTrue(hinted.isEmpty())
+                    } else {
+                        assertEquals(0, full.get())
+                        assertEquals(listOf(setOf(dir.resolve(newerPath ?: "Last.kt"))), hinted)
+                    }
                 }
-                assertTrue(successor.await(5, TimeUnit.SECONDS))
-                if (newerPath == "BUILD.bazel") {
-                    assertEquals(1, full.get())
-                    assertTrue(hinted.isEmpty())
-                } else {
-                    assertEquals(0, full.get())
-                    assertEquals(listOf(setOf(directory.resolve(newerPath ?: "Last.kt"))), hinted)
-                }
-            } finally {
-                controller.close()
-                workspace.toFile().deleteRecursively()
-            }
         }
     }
 
     @Test
     fun `topology edit during resolution requires full successor despite later source capture`() {
-        for (editAfterTopology in listOf(false, true)) {
-            val workspace = Files.createTempDirectory("indexino-topology-capture-")
-            val source = workspace.resolve("src/main/kotlin/Panel.kt")
-            val buildFile = workspace.resolve("build.gradle.kts")
-            Files.createDirectories(source.parent)
-            Files.writeString(source, "class Panel")
-            Files.writeString(buildFile, "include(\":app\")")
+        listOf(false, true).forEach { editAfterTopology ->
+            val workspace = createWorkspace("topology-edit-$editAfterTopology")
+            val source =
+                writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+            val buildFile = writeFile(workspace.resolve("app/build.gradle.kts"), "// build\n")
+            val sources = listOf(indexed(workspace, source))
             val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-            val sources = listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt"))
-            val successor = CountDownLatch(1)
-            val result = CompletableFuture<RefreshResult>()
-            val id = RefreshId.of("topology-capture")
-            val controller =
-                AutoRefreshController(
-                    workspace,
-                    AutoRefreshMode.ENABLED,
-                    refresh = { successor.countDown() },
-                    nativeWorkspaceWatcher = { _, _, _ -> TestNativeWatcher() },
+            val scheduler = FakeAutoRefreshScheduler()
+            val launches = AtomicInteger()
+            val resultFuture = CompletableFuture<RefreshResult>()
+            AutoRefreshController(
+                    workspace = workspace,
+                    mode = AutoRefreshMode.ENABLED,
+                    refresh = { launches.incrementAndGet() },
+                    nativeWorkspaceWatcher = { _, _, _ -> FakeNativeWatcher() },
+                    clockNanos = scheduler::nowNanos,
+                    scheduler = scheduler,
                 )
-            try {
-                controller.register(request, sources)
-                controller.onRefreshStarted(
-                    request,
-                    RefreshHandle.inFlight(id, result, CompletableFuture(), stopAction = {}),
-                    automatic = false,
-                )
-                if (!editAfterTopology) controller.onPathChangedForTests(buildFile)
-                controller.onTopologyResolutionStarted(request, id.value)
-                // A dependency added after this boundary cannot enter the resolved closure.
-                if (editAfterTopology) controller.onPathChangedForTests(buildFile)
-                controller.register(request, sources) // Source capture follows this callback.
-                result.complete(successfulResult(request, id))
-                if (editAfterTopology) {
-                    assertTrue(successor.await(5, TimeUnit.SECONDS), "Needs full discovery")
-                    assertEquals(
-                        SnapshotFreshness.DIRTY,
-                        controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-                    )
-                } else {
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                    while (
-                        controller.freshness(FreshnessPolicy.AWAIT_CURRENT) !=
-                            SnapshotFreshness.CURRENT && System.nanoTime() < deadline
-                    ) Thread.sleep(10)
-                    assertEquals(
-                        SnapshotFreshness.CURRENT,
-                        controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-                    )
-                    assertFalse(successor.await(300, TimeUnit.MILLISECONDS))
+                .use { controller ->
+                    controller.register(request, sources, listOf(workspace))
+                    val handle =
+                        RefreshHandle.inFlight(
+                            RefreshId.of("topo-race"),
+                            resultFuture,
+                            CompletableFuture(),
+                            {},
+                        )
+                    controller.onRefreshStarted(request, handle, automatic = false)
+                    if (!editAfterTopology) controller.onPathChangedForTests(buildFile)
+                    controller.onTopologyResolutionStarted(request, handle.id.value)
+                    if (editAfterTopology) controller.onPathChangedForTests(buildFile)
+                    controller.register(request, sources, listOf(workspace))
+                    val before = scheduler.immediateSubmitted()
+                    resultFuture.complete(successfulResult(request, handle.id))
+                    scheduler.awaitAndDrainImmediate(before + 1)
+                    if (editAfterTopology) {
+                        assertEquals(
+                            SnapshotFreshness.DIRTY,
+                            controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                        )
+                        scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                        assertEquals(1, launches.get())
+                    } else {
+                        assertEquals(
+                            SnapshotFreshness.CURRENT,
+                            controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                        )
+                        scheduler.advanceByMillis(DEFAULT_DEBOUNCE * 2)
+                        assertEquals(0, launches.get())
+                    }
                 }
-            } finally {
-                controller.close()
-                workspace.toFile().deleteRecursively()
-            }
         }
     }
 
     @Test
     fun `one nested FSEvents path produces one epoch even with several ancestor watches`() {
-        val workspace = Files.createTempDirectory("indexino-nested-event-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("nested-epoch")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val controller = AutoRefreshController(workspace, AutoRefreshMode.ENABLED, refresh = {})
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-                topologyRoots = listOf(workspace),
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
+                refresh = {},
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-            assertTrue(controller.directoriesForTests(request).size > 1)
-            controller.onPathChangedForTests(source)
-            assertEquals(1L, controller.dirtyEpochForTests(request))
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, listOf(indexed(workspace, source)), listOf(workspace))
+                assertTrue(controller.directoriesForTests(request).size > 1)
+                controller.onPathChangedForTests(source)
+                assertEquals(1L, controller.dirtyEpochForTests(request))
+            }
     }
 
     @Test
     fun `git bookkeeping inside a watched workspace does not dirty the scope`() {
-        val workspace = Files.createTempDirectory("indexino-git-bookkeeping-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("git-churn")
         Files.createDirectories(workspace.resolve(".git"))
         Files.createDirectories(workspace.resolve("nested/.git"))
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val controller = AutoRefreshController(workspace, AutoRefreshMode.ENABLED, refresh = {})
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-                topologyRoots = listOf(workspace),
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
+                refresh = {},
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-            // Origin resolution runs git status/diff, which may rewrite these files.
-            controller.onPathChangedForTests(workspace.resolve(".git/index.lock"))
-            controller.onPathChangedForTests(workspace.resolve(".git/index"))
-            controller.onPathChangedForTests(workspace.resolve("nested/.git/index"))
-            assertEquals(0L, controller.dirtyEpochForTests(request))
-
-            // A repository appearing or disappearing changes origin boundaries.
-            controller.onPathChangedForTests(workspace.resolve("nested/.git"))
-            assertEquals(1L, controller.dirtyEpochForTests(request))
-            controller.onPathChangedForTests(source)
-            assertEquals(2L, controller.dirtyEpochForTests(request))
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, listOf(indexed(workspace, source)), listOf(workspace))
+                controller.onPathChangedForTests(workspace.resolve(".git/index.lock"))
+                controller.onPathChangedForTests(workspace.resolve(".git/index"))
+                controller.onPathChangedForTests(workspace.resolve("nested/.git/index"))
+                assertEquals(0L, controller.dirtyEpochForTests(request))
+                controller.onPathChangedForTests(workspace.resolve("nested/.git"))
+                assertEquals(1L, controller.dirtyEpochForTests(request))
+                controller.onPathChangedForTests(source)
+                assertEquals(2L, controller.dirtyEpochForTests(request))
+            }
     }
 
     @Test
     fun `native workspace watcher keeps polling registrations to external roots`() {
-        val root = Files.createTempDirectory("indexino-native-coverage-")
-        val workspace = Files.createDirectories(root.resolve("workspace"))
-        val source = workspace.resolve("app/src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
-        val external = Files.createDirectories(root.resolve("external/src/main/kotlin"))
-        Files.writeString(external.resolve("Convention.kt"), "class Convention")
+        val workspace = createWorkspace("external-polling-ws")
+        val externalRoot = createWorkspace("external-polling-ext")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+        val externalSource =
+            writeFile(externalRoot.resolve("src/main/kotlin/Convention.kt"), "class Convention\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
         var nativeRoot: Path? = null
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
                 refresh = {},
-                nativeWorkspaceWatcher = { watchedRoot, _, _ ->
-                    nativeRoot = watchedRoot
-                    TestNativeWatcher()
+                nativeWorkspaceWatcher = { root, _, _ ->
+                    nativeRoot = root
+                    FakeNativeWatcher()
                 },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(
-                    IndexedSource.workspace(workspace, "app/src/main/kotlin/Panel.kt"),
-                    IndexedSource(
-                        "external:logic",
-                        root.resolve("external"),
-                        "src/main/kotlin/Convention.kt",
+            .use { controller ->
+                controller.register(
+                    request,
+                    listOf(
+                        indexed(workspace, source),
+                        indexed(externalRoot, externalSource, "ext"),
                     ),
-                ),
-                topologyRoots = listOf(workspace, root.resolve("external")),
-            )
-            assertEquals(workspace, nativeRoot)
-            assertTrue(controller.directoriesForTests(request).any { it.startsWith(workspace) })
-            val polled = controller.polledDirectoriesForTests()
-            assertTrue(polled.isNotEmpty(), "External roots still need polling coverage")
-            assertTrue(
-                polled.none { it.startsWith(workspace) },
-                "The native stream covers the workspace; polling it rescans every directory: $polled",
-            )
-            assertEquals(
-                SnapshotFreshness.CURRENT,
-                controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-            )
-        } finally {
-            controller.close()
-            root.toFile().deleteRecursively()
-        }
+                    listOf(workspace, externalRoot),
+                )
+                assertEquals(workspace, nativeRoot)
+                assertTrue(controller.directoriesForTests(request).any { it.startsWith(workspace) })
+                val polled = controller.polledDirectoriesForTests()
+                assertTrue(polled.isNotEmpty())
+                assertTrue(polled.none { it.startsWith(workspace) })
+                assertEquals(
+                    SnapshotFreshness.CURRENT,
+                    controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                )
+            }
     }
 
     @Test
     fun `watcher overflow after claiming a hint forces full reconciliation`() {
-        val workspace = Files.createTempDirectory("indexino-pending-overflow-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("overflow-after-claim")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+        val sources = listOf(indexed(workspace, source))
+        val topology = topologyFor(sources)
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val full = CountDownLatch(1)
+        val scheduler = FakeAutoRefreshScheduler()
+        val full = AtomicInteger()
         val hinted = AtomicInteger()
         lateinit var controller: AutoRefreshController
         controller =
             AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { full.countDown() },
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { full.incrementAndGet() },
                 topologyProvider = {
                     controller.onWatcherOverflowForTests()
-                    TopologyResult(
-                        listOf("src/main/kotlin/Panel.kt"),
-                        topology = "gradle",
-                        includeDeps = false,
-                        scope = ":app",
-                    )
+                    topology
                 },
                 refreshWithTopology = { _, _, _, _, _, _ -> hinted.incrementAndGet() },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            assertTrue(full.await(5, TimeUnit.SECONDS))
+        controller.use {
+            it.register(request, sources, listOf(workspace))
+            it.onPathChangedForTests(source)
+            scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+            assertEquals(1, full.get())
             assertEquals(0, hinted.get())
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
         }
     }
 
     @Test
     fun `only a native recursive stream vouches for the whole workspace tree`() {
-        val workspace = Files.createTempDirectory("indexino-recursive-root-").toRealPath()
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
-        val request = RefreshRequest.forScope(IndexScope.bazel("//:main"))
-        val topology =
-            TopologyResult(
-                listOf("src/main/kotlin/Panel.kt"),
-                topology = "bazel-query",
-                includeDeps = false,
-                scope = "//:main",
-            )
-        try {
-            for (native in listOf(true, false)) {
-                // Without an injected watcher, macOS still starts its real recursive stream.
-                val recursive =
-                    native ||
-                        AutoRefreshWatcherFactory.configuredKind() ==
-                            AutoRefreshWatcherKind.MAC_FSEVENTS
-                val roots = CopyOnWriteArrayList<Path?>()
-                val launched = CountDownLatch(1)
-                val transport =
-                    object : NativeWorkspaceWatcher {
-                        @Volatile override var isAlive = true
-
-                        override fun close() {
-                            isAlive = false
-                        }
-                    }
-                var coverage: (() -> Boolean)? = null
-                val controller =
-                    AutoRefreshController(
-                        workspace,
-                        AutoRefreshMode.ENABLED,
-                        refresh = {},
-                        topologyProvider = { topology },
-                        refreshWithTopology = { _, _, _, covered, recursiveRoot, _ ->
-                            coverage = covered
-                            roots += recursiveRoot
-                            launched.countDown()
-                        },
-                        nativeWorkspaceWatcher = if (native) { _, _, _ -> transport } else null,
-                    )
-                try {
-                    controller.register(
-                        request,
-                        listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-                    )
+        listOf(true, false).forEach { native ->
+            val workspace = createWorkspace("recursive-coverage-$native")
+            val source =
+                writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+            val sources = listOf(indexed(workspace, source))
+            val topology = topologyFor(sources)
+            val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+            val scheduler = FakeAutoRefreshScheduler()
+            val transport = FakeNativeWatcher()
+            val recursive =
+                native ||
+                    AutoRefreshWatcherFactory.configuredKind() ==
+                        AutoRefreshWatcherKind.MAC_FSEVENTS
+            val roots = CopyOnWriteArrayList<Path?>()
+            val coverages = CopyOnWriteArrayList<() -> Boolean>()
+            AutoRefreshController(
+                    workspace = workspace,
+                    mode = AutoRefreshMode.ENABLED,
+                    refresh = {},
+                    topologyProvider = { topology },
+                    refreshWithTopology = { _, _, _, coverage, root, _ ->
+                        roots.add(root)
+                        coverages.add(coverage)
+                    },
+                    nativeWorkspaceWatcher = if (native) ({ _, _, _ -> transport }) else null,
+                    clockNanos = scheduler::nowNanos,
+                    scheduler = scheduler,
+                )
+                .use { controller ->
+                    controller.register(request, sources, listOf(workspace))
                     controller.onPathChangedForTests(source)
-                    assertTrue(launched.await(5, TimeUnit.SECONDS))
-                    // Per-directory WatchService registrations miss unwatched directories.
-                    assertEquals(listOf(if (recursive) workspace else null), roots.toList())
-                    assertTrue(checkNotNull(coverage).invoke())
+                    scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                    assertEquals(listOf(if (recursive) workspace else null), roots)
+                    assertTrue(coverages.single().invoke())
                     if (native) {
-                        transport.isAlive = false
-                        assertFalse(
-                            checkNotNull(coverage).invoke(),
-                            "In-flight hash inheritance must be revoked",
-                        )
+                        transport.alive = false
+                        assertFalse(coverages.single().invoke())
                         assertEquals(
                             SnapshotFreshness.UNKNOWN,
                             controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
                         )
                         assertTrue(source.parent in controller.polledDirectoriesForTests())
-                        controller.register(
-                            request,
-                            listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-                        )
+                        controller.register(request, sources, listOf(workspace))
                         assertEquals(
                             SnapshotFreshness.UNKNOWN,
                             controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
                         )
                     }
-                } finally {
-                    controller.close()
                 }
-            }
-        } finally {
-            workspace.toFile().deleteRecursively()
         }
     }
 
     @Test
     fun `known source edit reuses resolved topology while captured build input re-resolves it`() {
-        val workspace = Files.createTempDirectory("indexino-topology-hint-")
-        val source = workspace.resolve("app/src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
-        val buildFile = workspace.resolve("app/build.gradle.kts")
-        Files.writeString(buildFile, "")
+        val workspace = createWorkspace("topology-reuse")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+        val buildFile = writeFile(workspace.resolve("app/build.gradle.kts"), "// build\n")
+        val sources = listOf(indexed(workspace, source))
+        val topology = topologyFor(sources)
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val topology =
-            TopologyResult(
-                listOf("app/src/main/kotlin/Panel.kt"),
-                topology = "gradle-parse",
-                includeDeps = false,
-                scope = ":app",
+
+        val firstScheduler = FakeAutoRefreshScheduler()
+        val firstHints = CopyOnWriteArrayList<TopologyResult>()
+        val firstHintedSources = CopyOnWriteArrayList<Set<Path>>()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = {},
+                topologyProvider = { topology },
+                refreshWithTopology = { _, topo, paths, _, _, _ ->
+                    firstHints.add(topo)
+                    firstHintedSources.add(paths)
+                },
+                clockNanos = firstScheduler::nowNanos,
+                scheduler = firstScheduler,
             )
-        val hints = CopyOnWriteArrayList<TopologyResult>()
-        val hintedSources = CopyOnWriteArrayList<Set<Path>>()
-        val firstCompleted = CountDownLatch(1)
-        val secondCompleted = CountDownLatch(1)
+            .use { controller ->
+                controller.register(request, sources, listOf(workspace))
+                controller.onPathChangedForTests(source)
+                firstScheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(listOf(topology), firstHints)
+                assertEquals(listOf(setOf(source)), firstHintedSources)
+            }
+
+        val secondScheduler = FakeAutoRefreshScheduler()
         val full = AtomicInteger()
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = {
-                    full.incrementAndGet()
-                    firstCompleted.countDown()
-                },
+        val secondHints = CopyOnWriteArrayList<TopologyResult>()
+        val secondHintedSources = CopyOnWriteArrayList<Set<Path>>()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { full.incrementAndGet() },
                 topologyProvider = { topology },
-                refreshWithTopology = { _, hint, paths, _, _, _ ->
-                    hints += hint
-                    hintedSources += paths
-                    firstCompleted.countDown()
+                refreshWithTopology = { _, topo, paths, _, _, _ ->
+                    secondHints.add(topo)
+                    secondHintedSources.add(paths)
                 },
+                clockNanos = secondScheduler::nowNanos,
+                scheduler = secondScheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "app/src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            assertTrue(firstCompleted.await(5, TimeUnit.SECONDS))
-            assertEquals(listOf(topology), hints)
-            assertEquals(listOf(setOf(source)), hintedSources)
-            // The first dispatch has not registered a handle; use an independent controller for
-            // the second event so a pending launch cannot mask the topology invalidation.
-        } finally {
-            controller.close()
-        }
-        val second =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = {
-                    full.incrementAndGet()
-                    secondCompleted.countDown()
-                },
-                topologyProvider = { topology },
-                refreshWithTopology = { _, hint, paths, _, _, _ ->
-                    hints += hint
-                    hintedSources += paths
-                    secondCompleted.countDown()
-                },
-            )
-        try {
-            second.register(
-                request,
-                listOf(
-                    IndexedSource.workspace(workspace, "app/src/main/kotlin/Panel.kt"),
-                    IndexedSource.workspace(workspace, "app/build.gradle.kts"),
-                ),
-            )
-            second.onPathChangedForTests(source)
-            second.onPathChangedForTests(buildFile)
-            assertTrue(secondCompleted.await(5, TimeUnit.SECONDS))
-            assertEquals(1, full.get())
-            assertEquals(listOf(topology), hints)
-            assertEquals(listOf(setOf(source)), hintedSources)
-        } finally {
-            second.close()
-            workspace.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(
+                    request,
+                    listOf(indexed(workspace, source), indexed(workspace, buildFile)),
+                    listOf(workspace),
+                )
+                controller.onPathChangedForTests(source)
+                controller.onPathChangedForTests(buildFile)
+                secondScheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(1, full.get())
+                assertTrue(secondHints.isEmpty())
+                assertTrue(secondHintedSources.isEmpty())
+            }
     }
 
     @Test
     fun `atomic replacement of a known source dispatches a safe refresh`() {
-        val workspace = Files.createTempDirectory("indexino-atomic-edit-").toRealPath()
-        val outside = Files.createTempDirectory("indexino-atomic-edit-outside-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
-        val replacement = outside.resolve("Panel.kt")
-        Files.writeString(replacement, "class ChangedPanel")
+        val workspace = createWorkspace("atomic-replace")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+        val replacement = writeFile(workspace.resolve("outside/Panel.kt"), "class ChangedPanel\n")
+        val sources = listOf(indexed(workspace, source))
+        val topology = topologyFor(sources)
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val topology =
-            TopologyResult(
-                listOf("src/main/kotlin/Panel.kt"),
-                topology = "gradle",
-                includeDeps = false,
-                scope = ":app",
-            )
         val refreshed = CountDownLatch(1)
         val full = AtomicInteger()
         val hinted = CopyOnWriteArrayList<Set<Path>>()
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
                 refresh = {
                     full.incrementAndGet()
                     refreshed.countDown()
                 },
                 topologyProvider = { topology },
                 refreshWithTopology = { _, _, paths, _, _, _ ->
-                    hinted += paths
+                    hinted.add(paths)
                     refreshed.countDown()
                 },
+                debounceMillis = REAL_WATCH_DEBOUNCE_MILLIS,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            Files.move(replacement, source, ATOMIC_MOVE, REPLACE_EXISTING)
-            assertTrue(refreshed.await(5, TimeUnit.SECONDS), "Atomic save must dispatch a refresh")
-            assertTrue(
-                (hinted == listOf(setOf(source)) && full.get() == 0) ||
-                    (hinted.isEmpty() && full.get() == 1),
-                "An atomic save must use the known source hint or reconcile fully: hinted=$hinted full=${full.get()}",
-            )
-            assertEquals("class ChangedPanel", Files.readString(source))
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-            outside.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, sources, listOf(workspace))
+                Files.move(
+                    replacement,
+                    source,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+                assertTrue(refreshed.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                val safeHint = hinted == listOf(setOf(source)) && full.get() == 0
+                val safeFull = hinted.isEmpty() && full.get() == 1
+                assertTrue(
+                    safeHint || safeFull,
+                    "Expected safe refresh, got hinted=$hinted full=${full.get()}",
+                )
+                assertEquals("class ChangedPanel\n", Files.readString(source))
+            }
     }
 
     @Test
     fun `deleted known source and newly created source both re-resolve topology`() {
-        val workspace = Files.createTempDirectory("indexino-source-membership-").toRealPath()
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("delete-and-create")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val full = CountDownLatch(1)
-        val hinted = AtomicInteger()
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { full.countDown() },
-                topologyProvider = {
-                    TopologyResult(
-                        listOf("src/main/kotlin/Panel.kt"),
-                        topology = "gradle",
-                        includeDeps = false,
-                        scope = ":app",
-                    )
-                },
-                refreshWithTopology = { _, _, _, _, _, _ -> hinted.incrementAndGet() },
-            )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            Files.delete(source)
-            assertTrue(full.await(5, TimeUnit.SECONDS), "A missing source changes membership")
-            assertEquals(0, hinted.get())
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
 
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
-        val additionFull = CountDownLatch(1)
-        val additionHinted = AtomicInteger()
-        val addition =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { additionFull.countDown() },
-                topologyProvider = {
-                    TopologyResult(
-                        listOf("src/main/kotlin/Panel.kt"),
-                        topology = "gradle",
-                        includeDeps = false,
-                        scope = ":app",
-                    )
-                },
-                refreshWithTopology = { _, _, _, _, _, _ -> additionHinted.incrementAndGet() },
+        val deleteRefreshed = CountDownLatch(1)
+        val deleteHinted = AtomicInteger()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { deleteRefreshed.countDown() },
+                topologyProvider = { topologyFor(listOf(indexed(workspace, source))) },
+                refreshWithTopology = { _, _, _, _, _, _ -> deleteHinted.incrementAndGet() },
+                debounceMillis = REAL_WATCH_DEBOUNCE_MILLIS,
             )
-        try {
-            addition.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
+            .use { controller ->
+                controller.register(request, listOf(indexed(workspace, source)), listOf(workspace))
+                Files.delete(source)
+                assertTrue(deleteRefreshed.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                assertEquals(0, deleteHinted.get())
+            }
+
+        writeFile(source, "class Panel\n")
+        val createRefreshed = CountDownLatch(1)
+        val createHinted = AtomicInteger()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { createRefreshed.countDown() },
+                topologyProvider = { topologyFor(listOf(indexed(workspace, source))) },
+                refreshWithTopology = { _, _, _, _, _, _ -> createHinted.incrementAndGet() },
+                debounceMillis = REAL_WATCH_DEBOUNCE_MILLIS,
             )
-            Files.writeString(source.parent.resolve("Added.kt"), "class Added")
-            assertTrue(additionFull.await(5, TimeUnit.SECONDS), "A new source changes membership")
-            assertEquals(0, additionHinted.get())
-        } finally {
-            addition.close()
-            workspace.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, listOf(indexed(workspace, source)), listOf(workspace))
+                writeFile(source.parent.resolve("Added.kt"), "class Added\n")
+                assertTrue(createRefreshed.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                assertEquals(0, createHinted.get())
+            }
     }
 
     @Test
     fun `watcher overflow reconciles every registered scope`() {
-        val workspace = Files.createTempDirectory(Path.of("/tmp"), "indexino-overflow-watch-")
-        val sourceRoot = workspace.resolve("src/main/kotlin")
-        Files.createDirectories(sourceRoot)
+        val workspace = createWorkspace("overflow-all-scopes")
+        val firstSource =
+            writeFile(workspace.resolve("first/src/main/kotlin/First.kt"), "class First\n")
+        val secondSource =
+            writeFile(workspace.resolve("second/src/main/kotlin/Second.kt"), "class Second\n")
         val first = RefreshRequest.forScope(IndexScope.gradle(":first"))
         val second = RefreshRequest.forScope(IndexScope.gradle(":second"))
-        val refreshed = ConcurrentHashMap.newKeySet<RefreshRequest>()
-        val reconciled = CountDownLatch(2)
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { request -> if (refreshed.add(request)) reconciled.countDown() },
-                reconciliationIntervalMillis = TimeUnit.MINUTES.toMillis(1),
+        val refreshed = CopyOnWriteArrayList<RefreshRequest>()
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { refreshed.add(it) },
+                reconciliationIntervalMillis = 60_000L,
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                first,
-                listOf(IndexedSource("workspace", workspace, "src/main/kotlin/First.kt")),
-            )
-            controller.register(
-                second,
-                listOf(IndexedSource("workspace", workspace, "src/main/kotlin/Second.kt")),
-            )
-            assertEquals(
-                SnapshotFreshness.CURRENT,
-                controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-            )
-
-            controller.onWatcherOverflowForTests()
-
-            assertEquals(
-                SnapshotFreshness.UNKNOWN,
-                controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-            )
-            assertTrue(
-                reconciled.await(5, TimeUnit.SECONDS),
-                "Overflow must reconcile promptly, without waiting for the periodic timer",
-            )
-            assertEquals(setOf(first, second), refreshed)
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(
+                    first,
+                    listOf(indexed(workspace, firstSource)),
+                    listOf(workspace),
+                )
+                controller.register(
+                    second,
+                    listOf(indexed(workspace, secondSource)),
+                    listOf(workspace),
+                )
+                assertEquals(
+                    SnapshotFreshness.CURRENT,
+                    controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                )
+                controller.onWatcherOverflowForTests()
+                assertEquals(
+                    SnapshotFreshness.UNKNOWN,
+                    controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                )
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(setOf(first, second), refreshed.toSet())
+            }
     }
 
     @Test
     fun `edit during active automatic refresh schedules a successor`() {
-        val workspace = Files.createTempDirectory(Path.of("/tmp"), "indexino-active-edit-")
-        val sourceRoot = workspace.resolve("src/main/kotlin")
-        val source = sourceRoot.resolve("Panel.kt")
-        Files.createDirectories(sourceRoot)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("edit-during-active")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val firstStarted = CountDownLatch(1)
-        val successorStarted = CountDownLatch(1)
+        val scheduler = FakeAutoRefreshScheduler()
         val firstResult = CompletableFuture<RefreshResult>()
-        lateinit var controller: AutoRefreshController
         val refreshCount = AtomicInteger()
+        lateinit var controller: AutoRefreshController
         controller =
             AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { refreshed ->
-                    assertEquals(request, refreshed)
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { received ->
                     if (refreshCount.incrementAndGet() == 1) {
-                        val id = RefreshId.of("active")
-                        controller.onRefreshStarted(
-                            request,
+                        val handle =
                             RefreshHandle.inFlight(
-                                id,
+                                RefreshId.of("first"),
                                 firstResult,
                                 CompletableFuture(),
-                                stopAction = {},
-                            ),
-                        )
-                        firstStarted.countDown()
-                    } else {
-                        successorStarted.countDown()
+                                {},
+                            )
+                        controller.onRefreshStarted(received, handle)
                     }
                 },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource("workspace", workspace, "src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            assertTrue(
-                firstStarted.await(5, TimeUnit.SECONDS),
-                "Initial automatic refresh did not start",
-            )
-
-            controller.onPathChangedForTests(source)
-            assertEquals(
-                SnapshotFreshness.DIRTY,
-                controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-            )
-            firstResult.complete(successfulResult(request, RefreshId.of("active")))
-
-            assertTrue(
-                successorStarted.await(5, TimeUnit.SECONDS),
-                "Newer edit did not start a successor",
-            )
+        controller.use {
+            it.register(request, listOf(indexed(workspace, source)))
+            it.onPathChangedForTests(source)
+            scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+            assertEquals(1, refreshCount.get())
+            it.onPathChangedForTests(source)
+            assertEquals(SnapshotFreshness.DIRTY, it.freshness(FreshnessPolicy.AWAIT_CURRENT))
+            val before = scheduler.immediateSubmitted()
+            firstResult.complete(successfulResult(request, RefreshId.of("first")))
+            scheduler.awaitAndDrainImmediate(before + 1)
+            scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
             assertEquals(2, refreshCount.get())
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
         }
     }
 
     @Test
     fun `active refresh successor waits only for remaining quiet time`() {
-        for (alreadyQuiet in listOf(true, false)) {
-            val workspace = Files.createTempDirectory("indexino-successor-quiet-")
-            val source = workspace.resolve("src/main/kotlin/Panel.kt")
-            Files.createDirectories(source.parent)
-            Files.writeString(source, "class Panel")
+        listOf(true, false).forEach { alreadyQuiet ->
+            val workspace = createWorkspace("remaining-quiet-$alreadyQuiet")
+            val source =
+                writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
             val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-            val firstStarted = CountDownLatch(1)
-            val successorStarted = CountDownLatch(1)
+            val scheduler = FakeAutoRefreshScheduler()
             val firstResult = CompletableFuture<RefreshResult>()
             val refreshCount = AtomicInteger()
             lateinit var controller: AutoRefreshController
             controller =
                 AutoRefreshController(
-                    workspace,
-                    AutoRefreshMode.ENABLED,
-                    refresh = {
+                    workspace = workspace,
+                    mode = AutoRefreshMode.ENABLED,
+                    refresh = { received ->
                         if (refreshCount.incrementAndGet() == 1) {
-                            val id = RefreshId.of("first")
-                            controller.onRefreshStarted(
-                                request,
+                            val handle =
                                 RefreshHandle.inFlight(
-                                    id,
+                                    RefreshId.of("first"),
                                     firstResult,
                                     CompletableFuture(),
-                                    stopAction = {},
-                                ),
-                            )
-                            firstStarted.countDown()
-                        } else successorStarted.countDown()
+                                    {},
+                                )
+                            controller.onRefreshStarted(received, handle)
+                        }
                     },
                     debounceMillis = 500L,
+                    clockNanos = scheduler::nowNanos,
+                    scheduler = scheduler,
                 )
-            try {
-                controller.register(
-                    request,
-                    listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-                )
-                controller.onPathChangedForTests(source)
-                assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
-                controller.onPathChangedForTests(source)
-                if (alreadyQuiet) Thread.sleep(600L)
-                firstResult.complete(successfulResult(request, RefreshId.of("first")))
+            controller.use {
+                it.register(request, listOf(indexed(workspace, source)))
+                it.onPathChangedForTests(source)
+                scheduler.advanceByMillis(500L)
+                assertEquals(1, refreshCount.get())
+                it.onPathChangedForTests(source)
                 if (alreadyQuiet) {
-                    assertTrue(
-                        successorStarted.await(250, TimeUnit.MILLISECONDS),
-                        "An already-quiet edit should not wait another full interval",
-                    )
+                    scheduler.advanceByMillis(600L)
+                    val before = scheduler.immediateSubmitted()
+                    firstResult.complete(successfulResult(request, RefreshId.of("first")))
+                    scheduler.awaitAndDrainImmediate(before + 1)
+                    scheduler.advanceByMillis(0L)
                 } else {
-                    assertFalse(
-                        successorStarted.await(150, TimeUnit.MILLISECONDS),
-                        "A recent edit still needs quiet time",
-                    )
-                    assertTrue(successorStarted.await(5, TimeUnit.SECONDS))
+                    val before = scheduler.immediateSubmitted()
+                    firstResult.complete(successfulResult(request, RefreshId.of("first")))
+                    scheduler.awaitAndDrainImmediate(before + 1)
+                    scheduler.advanceByMillis(150L)
+                    assertEquals(1, refreshCount.get())
+                    scheduler.advanceByMillis(350L)
                 }
                 assertEquals(2, refreshCount.get())
-            } finally {
-                controller.close()
-                workspace.toFile().deleteRecursively()
             }
         }
     }
 
     @Test
     fun `already quiet successor waits for previous worker retirement`() {
-        val workspace = Files.createTempDirectory("indexino-successor-retirement-")
-        val otherRoot = Files.createTempDirectory("indexino-other-scope-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        val otherSource = otherRoot.resolve("src/main/kotlin/Other.kt")
-        Files.createDirectories(source.parent)
-        Files.createDirectories(otherSource.parent)
-        Files.writeString(source, "class Panel")
-        Files.writeString(otherSource, "class Other")
-        val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val otherRequest = RefreshRequest.forScope(IndexScope.gradle(":lib"))
+        val workspace = createWorkspace("wait-retirement")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+        val otherSource =
+            writeFile(workspace.resolve("otherRoot/src/main/kotlin/Other.kt"), "class Other\n")
+        val appRequest = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val libRequest = RefreshRequest.forScope(IndexScope.gradle(":lib"))
+        val scheduler = FakeAutoRefreshScheduler()
         val firstWorkerStarted = CountDownLatch(1)
         val allowFirstResult = CountDownLatch(1)
         val releaseFirstWorker = CountDownLatch(1)
-        val successorDispatched = CountDownLatch(1)
         val successorWorkerStarted = CountDownLatch(1)
+        val successorDispatched = CountDownLatch(1)
         val otherScopeDispatched = CountDownLatch(1)
-        val dispatchCount = AtomicInteger()
         val workerCount = AtomicInteger()
         lateinit var controller: AutoRefreshController
         controller =
             AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { refreshed ->
-                    if (refreshed == otherRequest) otherScopeDispatched.countDown()
-                    else {
-                        val dispatch = dispatchCount.incrementAndGet()
-                        val operation =
-                            IndexingCoordinator.start(workspace, request) { worker ->
-                                if (workerCount.incrementAndGet() == 1) {
-                                    firstWorkerStarted.countDown()
-                                    check(allowFirstResult.await(5, TimeUnit.SECONDS))
-                                    worker.result.complete(successfulResult(request, worker.id))
-                                    check(releaseFirstWorker.await(5, TimeUnit.SECONDS))
-                                } else {
-                                    successorWorkerStarted.countDown()
-                                    worker.result.complete(successfulResult(request, worker.id))
-                                }
-                            }
-                        controller.onRefreshStarted(
-                            request,
-                            RefreshHandle.inFlight(
-                                operation.id,
-                                operation.result,
-                                operation.terminalEvent,
-                                stopAction = {},
-                            ),
-                        )
-                        if (dispatch > 1) successorDispatched.countDown()
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { received ->
+                    if (received == libRequest) {
+                        otherScopeDispatched.countDown()
+                        return@AutoRefreshController
                     }
+                    val count = workerCount.incrementAndGet()
+                    if (count == 2) successorDispatched.countDown()
+                    val operation =
+                        IndexingCoordinator.start(workspace, received) { worker ->
+                            if (count == 1) {
+                                firstWorkerStarted.countDown()
+                                assertTrue(allowFirstResult.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                                worker.result.complete(successfulResult(received, worker.id))
+                                assertTrue(releaseFirstWorker.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                            } else {
+                                successorWorkerStarted.countDown()
+                                worker.complete(successfulResult(received, worker.id))
+                            }
+                        }
+                    val handle =
+                        RefreshHandle.inFlight(
+                            operation.id,
+                            operation.result,
+                            operation.terminalEvent,
+                            operation::stop,
+                        )
+                    controller.onRefreshStarted(received, handle)
                 },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
         try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            assertTrue(firstWorkerStarted.await(5, TimeUnit.SECONDS))
-            controller.onPathChangedForTests(source)
-            controller.register(
-                otherRequest,
-                listOf(IndexedSource("other", otherRoot, "src/main/kotlin/Other.kt")),
-            )
-            Thread.sleep(250L)
-            allowFirstResult.countDown()
-            controller.onPathChangedForTests(otherSource)
-            assertTrue(
-                otherScopeDispatched.await(450, TimeUnit.MILLISECONDS),
-                "A waiting worker must not block another scope's debounce",
-            )
-            assertFalse(
-                successorDispatched.await(150, TimeUnit.MILLISECONDS),
-                "A completed result is not a retired worker: do not join the old handle",
-            )
-            releaseFirstWorker.countDown()
-            assertTrue(successorDispatched.await(5, TimeUnit.SECONDS))
-            assertTrue(successorWorkerStarted.await(5, TimeUnit.SECONDS))
-            assertEquals(2, workerCount.get())
+            controller.use {
+                it.register(appRequest, listOf(indexed(workspace, source)))
+                it.onPathChangedForTests(source)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertTrue(firstWorkerStarted.await(WAIT_SECONDS, TimeUnit.SECONDS))
+
+                it.onPathChangedForTests(source)
+                it.register(libRequest, listOf(indexed(workspace, otherSource)))
+                allowFirstResult.countDown()
+                scheduler.advanceByMillis(250L)
+
+                it.onPathChangedForTests(otherSource)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertTrue(otherScopeDispatched.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                assertEquals(1L, successorDispatched.count)
+
+                val before = scheduler.immediateSubmitted()
+                releaseFirstWorker.countDown()
+                scheduler.awaitAndDrainImmediate(before + 1)
+                scheduler.advanceByMillis(0L)
+                assertTrue(successorDispatched.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                assertTrue(successorWorkerStarted.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                assertEquals(2, workerCount.get())
+            }
         } finally {
             allowFirstResult.countDown()
             releaseFirstWorker.countDown()
-            controller.close()
-            workspace.toFile().deleteRecursively()
-            otherRoot.toFile().deleteRecursively()
         }
     }
 
     @Test
     fun `known edits during active refresh keep successor hint but unknown edits reconcile fully`() {
-        for (unknown in listOf(false, true)) {
-            val workspace = Files.createTempDirectory("indexino-active-hints-")
-            val first = workspace.resolve("src/main/kotlin/First.kt")
-            val second = workspace.resolve("src/main/kotlin/Second.kt")
-            Files.createDirectories(first.parent)
-            Files.writeString(first, "class First")
-            Files.writeString(second, "class Second")
-            val buildFile = workspace.resolve("BUILD.bazel")
-            Files.writeString(buildFile, "")
-            val request = RefreshRequest.forScope(IndexScope.bazel("//:main"))
-            val topology =
-                TopologyResult(
-                    listOf("src/main/kotlin/First.kt", "src/main/kotlin/Second.kt"),
-                    topology = "bazel-query",
-                    includeDeps = false,
-                    scope = "//:main",
-                )
-            val firstStarted = CountDownLatch(1)
-            val successorStarted = CountDownLatch(1)
-            val firstResult = CompletableFuture<RefreshResult>()
-            val hints = CopyOnWriteArrayList<Set<Path>>()
+        listOf(false, true).forEach { unknown ->
+            val workspace = createWorkspace("successor-hint-$unknown")
+            val dir = workspace.resolve("app/src/main/kotlin")
+            val first = writeFile(dir.resolve("First.kt"), "class First\n")
+            val second = writeFile(dir.resolve("Second.kt"), "class Second\n")
+            val buildFile = writeFile(workspace.resolve("BUILD.bazel"), "# build\n")
+            val sources = listOf(indexed(workspace, first), indexed(workspace, second))
+            val topology = topologyFor(sources)
+            val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+            val scheduler = FakeAutoRefreshScheduler()
             val full = AtomicInteger()
+            val hints = CopyOnWriteArrayList<Set<Path>>()
+            val firstResult = CompletableFuture<RefreshResult>()
             lateinit var controller: AutoRefreshController
             controller =
                 AutoRefreshController(
-                    workspace,
-                    AutoRefreshMode.ENABLED,
-                    refresh = {
-                        full.incrementAndGet()
-                        successorStarted.countDown()
-                    },
+                    workspace = workspace,
+                    mode = AutoRefreshMode.ENABLED,
+                    refresh = { full.incrementAndGet() },
                     topologyProvider = { topology },
-                    refreshWithTopology = { _, _, paths, _, _, _ ->
-                        hints += paths
+                    refreshWithTopology = { received, _, paths, _, _, _ ->
+                        hints.add(paths)
                         if (hints.size == 1) {
-                            val id = RefreshId.of("first")
-                            controller.onRefreshStarted(
-                                request,
+                            val handle =
                                 RefreshHandle.inFlight(
-                                    id,
+                                    RefreshId.of("first"),
                                     firstResult,
                                     CompletableFuture(),
-                                    stopAction = {},
-                                ),
-                            )
-                            firstStarted.countDown()
-                        } else successorStarted.countDown()
+                                    {},
+                                )
+                            controller.onRefreshStarted(received, handle)
+                        }
                     },
-                    nativeWorkspaceWatcher = { _, _, _ -> TestNativeWatcher() },
+                    nativeWorkspaceWatcher = { _, _, _ -> FakeNativeWatcher() },
+                    clockNanos = scheduler::nowNanos,
+                    scheduler = scheduler,
                 )
-            try {
-                controller.register(
-                    request,
-                    listOf(
-                        IndexedSource.workspace(workspace, "src/main/kotlin/First.kt"),
-                        IndexedSource.workspace(workspace, "src/main/kotlin/Second.kt"),
-                    ),
-                )
-                controller.onPathChangedForTests(first)
-                assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
-                controller.onPathChangedForTests(if (unknown) buildFile else second)
+            controller.use {
+                it.register(request, sources, listOf(workspace))
+                it.onPathChangedForTests(first)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                it.onPathChangedForTests(if (unknown) buildFile else second)
+                val before = scheduler.immediateSubmitted()
                 firstResult.complete(successfulResult(request, RefreshId.of("first")))
-                assertTrue(successorStarted.await(5, TimeUnit.SECONDS))
+                scheduler.awaitAndDrainImmediate(before + 1)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
                 if (unknown) {
                     assertEquals(1, full.get())
                     assertEquals(listOf(setOf(first)), hints)
@@ -1237,491 +984,454 @@ class AutoRefreshControllerTest {
                     assertEquals(0, full.get())
                     assertEquals(listOf(setOf(first), setOf(second)), hints)
                 }
-            } finally {
-                controller.close()
-                workspace.toFile().deleteRecursively()
             }
         }
     }
 
     @Test
     fun `edit after a worker captures input but before its handle is registered starts a successor`() {
-        assertEditBeforeHandleRegistrationStartsSuccessor(promoteForAwaitCurrent = false)
+        verifyEditBeforeHandleRegistration(promoteForAwaitCurrent = false)
     }
 
     @Test
     fun `await current promotion preserves an edit before handle registration`() {
-        assertEditBeforeHandleRegistrationStartsSuccessor(promoteForAwaitCurrent = true)
+        verifyEditBeforeHandleRegistration(promoteForAwaitCurrent = true)
     }
 
     @Test
     fun `await current waits for a claimed refresh to register without another edit`() {
-        val workspace = Files.createTempDirectory(Path.of("/tmp"), "indexino-claim-await-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("await-claimed")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val scheduler = FakeAutoRefreshScheduler()
         val claimed = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val acquiring = CountDownLatch(1)
-        val id = RefreshId.of("claimed")
         lateinit var controller: AutoRefreshController
         controller =
             AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = {
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { received ->
                     claimed.countDown()
-                    check(release.await(5, TimeUnit.SECONDS))
+                    assertTrue(release.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    val id = RefreshId.of("claimed")
                     controller.onRefreshStarted(
-                        request,
-                        RefreshHandle.inFlight(
-                            id,
-                            CompletableFuture.completedFuture(successfulResult(request, id)),
-                            CompletableFuture(),
-                            stopAction = {},
-                        ),
+                        received,
+                        RefreshHandle(id, successfulResult(received, id)),
                     )
                 },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            assertTrue(claimed.await(5, TimeUnit.SECONDS))
-            val acquisition = CompletableFuture.supplyAsync {
-                acquiring.countDown()
-                controller.startQueuedForAwaitCurrent()
-            }
-            assertTrue(acquiring.await(5, TimeUnit.SECONDS))
-            assertFailsWith<TimeoutException>("AWAIT_CURRENT cannot pass an unregistered refresh") {
-                acquisition.get(200, TimeUnit.MILLISECONDS)
-            }
-            release.countDown()
-            acquisition.get(5, TimeUnit.SECONDS)
-        } finally {
-            release.countDown()
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
-    }
-
-    private fun assertEditBeforeHandleRegistrationStartsSuccessor(promoteForAwaitCurrent: Boolean) {
-        val workspace = Files.createTempDirectory(Path.of("/tmp"), "indexino-launch-edit-")
-        val sourceRoot = workspace.resolve("src/main/kotlin")
-        val source = sourceRoot.resolve("Panel.kt")
-        Files.createDirectories(sourceRoot)
-        Files.writeString(source, "class Panel")
-        val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val version = AtomicInteger(1)
-        val observed = CopyOnWriteArrayList<Int>()
-        val successorStarted = CountDownLatch(1)
-        lateinit var controller: AutoRefreshController
-        controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = {
-                    observed.add(
-                        version.get()
-                    ) // The worker captured this input before registration.
-                    if (observed.size == 1) {
-                        version.set(2)
-                        controller.onPathChangedForTests(source)
-                        val id = RefreshId.of("launched")
-                        controller.onRefreshStarted(
-                            request,
-                            RefreshHandle.inFlight(
-                                id,
-                                CompletableFuture.completedFuture(successfulResult(request, id)),
-                                CompletableFuture(),
-                                stopAction = {},
-                            ),
-                        )
-                    } else {
-                        successorStarted.countDown()
+        controller.use {
+            it.register(request, listOf(indexed(workspace, source)))
+            it.onPathChangedForTests(source)
+            val advance = CompletableFuture.runAsync { scheduler.advanceByMillis(DEFAULT_DEBOUNCE) }
+            assertTrue(claimed.await(WAIT_SECONDS, TimeUnit.SECONDS))
+            val acquisition = CompletableFuture<Unit>()
+            val waiter =
+                Thread {
+                        it.startQueuedForAwaitCurrent()
+                        acquisition.complete(Unit)
                     }
-                },
-            )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource("workspace", workspace, "src/main/kotlin/Panel.kt")),
-            )
-            controller.onPathChangedForTests(source)
-            if (promoteForAwaitCurrent) controller.startQueuedForAwaitCurrent()
-            assertTrue(
-                successorStarted.await(5, TimeUnit.SECONDS),
-                "An edit after the first capture needs a successor",
-            )
-            assertEquals(listOf(1, 2), observed.toList())
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
+                    .apply {
+                        isDaemon = true
+                        start()
+                    }
+            awaitWaitingState(waiter)
+            assertFalse(acquisition.isDone)
+            release.countDown()
+            acquisition.get(WAIT_SECONDS, TimeUnit.SECONDS)
+            advance.get(WAIT_SECONDS, TimeUnit.SECONDS)
         }
     }
 
     @Test
     fun `burst waits for quiet before starting its first refresh`() {
-        val workspace = Files.createTempDirectory(Path.of("/tmp"), "indexino-burst-edit-")
-        val sourceRoot = workspace.resolve("src/main/kotlin")
-        val source = sourceRoot.resolve("Panel.kt")
-        Files.createDirectories(sourceRoot)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("burst-quiet")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val observed = CopyOnWriteArrayList<Int>()
-        val firstRefresh = CountDownLatch(1)
+        val scheduler = FakeAutoRefreshScheduler()
         val version = AtomicInteger()
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = {
-                    observed.add(version.get())
-                    firstRefresh.countDown()
-                },
+        val observed = CopyOnWriteArrayList<Int>()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { observed.add(version.get()) },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource("workspace", workspace, "src/main/kotlin/Panel.kt")),
-            )
-            repeat(12) {
-                version.incrementAndGet()
-                controller.onPathChangedForTests(source)
-                Thread.sleep(70L)
+            .use { controller ->
+                controller.register(request, listOf(indexed(workspace, source)))
+                repeat(12) {
+                    version.incrementAndGet()
+                    controller.onPathChangedForTests(source)
+                    scheduler.advanceByMillis(70L)
+                }
+                assertTrue(observed.isEmpty())
+                scheduler.advanceByMillis(80L)
+                assertEquals(listOf(12), observed)
             }
-            assertTrue(firstRefresh.await(5, TimeUnit.SECONDS))
-            assertEquals(listOf(12), observed.toList(), "Burst must not start from its first edit")
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
     }
 
     @Test
     fun `events in one callback burst do not add a second full debounce`() {
-        val workspace = Files.createTempDirectory("indexino-callback-burst-")
-        val source = workspace.resolve("src/main/kotlin/Panel.kt")
+        val workspace = createWorkspace("burst-single-debounce")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val temporary = source.resolveSibling("Panel.kt.tmp")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Panel")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val refreshed = CountDownLatch(1)
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { refreshed.countDown() },
-                nativeWorkspaceWatcher = { _, _, _ -> TestNativeWatcher() },
+        val scheduler = FakeAutoRefreshScheduler()
+        val refreshed = AtomicInteger()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { refreshed.incrementAndGet() },
+                nativeWorkspaceWatcher = { _, _, _ -> FakeNativeWatcher() },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource.workspace(workspace, "src/main/kotlin/Panel.kt")),
-            )
-            val start = System.nanoTime()
-            controller.onPathChangedForTests(temporary)
-            controller.onPathChangedForTests(source)
-            val remaining =
-                TimeUnit.MILLISECONDS.toNanos(COALESCED_QUIET_DEADLINE_MILLIS) -
-                    (System.nanoTime() - start)
-            assertTrue(
-                refreshed.await(remaining.coerceAtLeast(0), TimeUnit.NANOSECONDS),
-                "A callback burst should start after one quiet interval, not two",
-            )
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, listOf(indexed(workspace, source)), listOf(workspace))
+                controller.onPathChangedForTests(temporary)
+                controller.onPathChangedForTests(source)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(1, refreshed.get())
+            }
     }
 
     @Test
     fun `continuous burst starts a refresh within the maximum delay and retains the final edit`() {
-        val workspace = Files.createTempDirectory(Path.of("/tmp"), "indexino-continuous-edit-")
-        val sourceRoot = workspace.resolve("src/main/kotlin")
-        val source = sourceRoot.resolve("Panel.kt")
-        Files.createDirectories(sourceRoot)
-        Files.writeString(source, "class Panel")
+        val workspace = createWorkspace("burst-max-delay")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
         val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-        val observed = CopyOnWriteArrayList<Int>()
-        val firstRefresh = CountDownLatch(1)
-        val lastRefresh = CountDownLatch(1)
+        val scheduler = FakeAutoRefreshScheduler()
         val version = AtomicInteger()
+        val observed = CopyOnWriteArrayList<Int>()
         lateinit var controller: AutoRefreshController
         controller =
             AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = {
-                    val current = version.get()
-                    observed.add(current)
-                    val id = RefreshId.of("continuous-$current")
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { received ->
+                    val seen = version.get()
+                    observed.add(seen)
+                    val id = RefreshId.of("burst-$seen")
                     controller.onRefreshStarted(
-                        request,
-                        RefreshHandle.inFlight(
-                            id,
-                            CompletableFuture.completedFuture(successfulResult(request, id)),
-                            CompletableFuture(),
-                            stopAction = {},
-                        ),
+                        received,
+                        RefreshHandle(id, successfulResult(received, id)),
                     )
-                    firstRefresh.countDown()
-                    if (current == 20) lastRefresh.countDown()
                 },
-                maxDebounceNanos = TimeUnit.MILLISECONDS.toNanos(350),
+                maxDebounceNanos = TimeUnit.MILLISECONDS.toNanos(350L),
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(
-                request,
-                listOf(IndexedSource("workspace", workspace, "src/main/kotlin/Panel.kt")),
-            )
+        controller.use {
+            it.register(request, listOf(indexed(workspace, source)))
             repeat(20) {
                 version.incrementAndGet()
                 controller.onPathChangedForTests(source)
-                Thread.sleep(70L)
+                val before = scheduler.immediateSubmitted()
+                scheduler.advanceByMillis(70L)
+                if (scheduler.immediateSubmitted() > before) scheduler.drainDue()
             }
-            assertTrue(firstRefresh.await(5, TimeUnit.SECONDS))
-            assertTrue(observed.first() < 20, "Continuous edits must not defer refresh forever")
-            assertTrue(lastRefresh.await(5, TimeUnit.SECONDS), "Final edit needs a successor")
-        } finally {
-            controller.close()
-            workspace.toFile().deleteRecursively()
+            scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+            assertTrue(observed.isNotEmpty())
+            assertTrue(observed.first() < 20, "Expected early refresh, got $observed")
+            assertEquals(20, observed.last())
         }
     }
 
     @Test
     fun `external origin changes reach the refresh queue`() {
-        val root = Files.createTempDirectory(Path.of("/tmp"), "indexino-external-watch-")
-        val workspace = root.resolve("workspace")
-        val externalRoot = root.resolve("external")
-        val sourceRoot = externalRoot.resolve("src/main/kotlin")
-        val source = sourceRoot.resolve("Convention.kt")
-        Files.createDirectories(workspace)
-        Files.createDirectories(sourceRoot)
-        Files.writeString(source, "class Convention")
-        val refreshes = AtomicInteger()
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { refreshes.incrementAndGet() },
+        val workspace = createWorkspace("ext-origin-ws")
+        val externalRoot = createWorkspace("ext-origin-ext")
+        val source =
+            writeFile(externalRoot.resolve("src/main/kotlin/Convention.kt"), "class Convention\n")
+        val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val scheduler = FakeAutoRefreshScheduler()
+        val refreshed = AtomicInteger()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { refreshed.incrementAndGet() },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-            controller.register(
-                request,
-                listOf(IndexedSource("external", externalRoot, "src/main/kotlin/Convention.kt")),
-            )
-
-            assertTrue(sourceRoot in controller.directoriesForTests(request))
-            controller.onPathChangedForTests(source)
-            awaitRefresh(refreshes)
-        } finally {
-            controller.close()
-            root.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(
+                    request,
+                    listOf(indexed(externalRoot, source, "external")),
+                    listOf(workspace, externalRoot),
+                )
+                assertTrue(source.parent in controller.directoriesForTests(request))
+                controller.onPathChangedForTests(source)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(1, refreshed.get())
+            }
     }
 
     @Test
     fun `watches empty non-main source roots discovered from topology without native coverage`() {
-        val root = Files.createTempDirectory(Path.of("/tmp"), "indexino-empty-source-root-")
-        val workspace = root.resolve("workspace")
+        val workspace = createWorkspace("empty-common-main")
         val sourceRoot = workspace.resolve("module/src/commonMain/kotlin")
         Files.createDirectories(sourceRoot)
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
+        val request = RefreshRequest.forScope(IndexScope.gradle(":module"))
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
                 refresh = {},
-                nativeWorkspaceWatcher = { _, _, _ -> error("native coverage unavailable") },
+                nativeWorkspaceWatcher = { _, _, _ -> error("disable native") },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            val request = RefreshRequest.forScope(IndexScope.gradle(":module"))
-            controller.register(request, sources = emptyList(), topologyRoots = listOf(workspace))
-
-            assertTrue(sourceRoot in controller.directoriesForTests(request))
-            assertTrue(sourceRoot in controller.polledDirectoriesForTests())
-        } finally {
-            controller.close()
-            root.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, emptyList(), listOf(workspace))
+                assertTrue(sourceRoot in controller.directoriesForTests(request))
+                assertTrue(sourceRoot in controller.polledDirectoriesForTests())
+            }
     }
 
     @Test
     fun `watches compose resources roots discovered from topology without native coverage`() {
-        val root = Files.createTempDirectory(Path.of("/tmp"), "indexino-compose-resource-watch-")
-        val workspace = root.resolve("workspace")
+        val workspace = createWorkspace("empty-compose-resources")
         val sourceRoot = workspace.resolve("module/src/commonMain/composeResources")
         Files.createDirectories(sourceRoot)
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
+        val request = RefreshRequest.forScope(IndexScope.gradle(":module"))
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.DISABLED,
                 refresh = {},
-                nativeWorkspaceWatcher = { _, _, _ -> error("native coverage unavailable") },
+                nativeWorkspaceWatcher = { _, _, _ -> error("disable native") },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            val request = RefreshRequest.forScope(IndexScope.gradle(":module"))
-            controller.register(request, sources = emptyList(), topologyRoots = listOf(workspace))
-
-            assertTrue(sourceRoot in controller.directoriesForTests(request))
-            assertTrue(sourceRoot in controller.polledDirectoriesForTests())
-        } finally {
-            controller.close()
-            root.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, emptyList(), listOf(workspace))
+                assertTrue(sourceRoot in controller.directoriesForTests(request))
+                assertTrue(sourceRoot in controller.polledDirectoriesForTests())
+            }
     }
 
     @Test
     fun `recursive native coverage needs only the workspace root for unseen sources`() {
-        val root = Files.createTempDirectory("indexino-native-root-watch-")
-        val workspace = Files.createDirectories(root.resolve("workspace"))
-        val sourceRoot = Files.createDirectories(workspace.resolve("module/src/commonMain/kotlin"))
+        val workspace = createWorkspace("native-unseen")
+        val sourceRoot = workspace.resolve("module/src/commonMain/kotlin")
+        Files.createDirectories(sourceRoot)
         val request = RefreshRequest.forScope(IndexScope.gradle(":module"))
-        val refreshes = AtomicInteger()
-        val native =
-            object : NativeWorkspaceWatcher {
-                @Volatile override var isAlive = true
-
-                override fun close() {
-                    isAlive = false
-                }
-            }
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { refreshes.incrementAndGet() },
+        val native = FakeNativeWatcher()
+        val refreshed = AtomicInteger()
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { refreshed.incrementAndGet() },
                 nativeWorkspaceWatcher = { _, _, _ -> native },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            controller.register(request, sources = emptyList(), topologyRoots = listOf(workspace))
-            assertEquals(setOf(workspace), controller.directoriesForTests(request))
-            controller.onPathChangedForTests(sourceRoot.resolve("New.kt"))
-            awaitRefresh(refreshes)
-            native.isAlive = false
-            controller.register(request, sources = emptyList(), topologyRoots = listOf(workspace))
-            assertTrue(sourceRoot in controller.directoriesForTests(request))
-            assertEquals(
-                SnapshotFreshness.UNKNOWN,
-                controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
-            )
-        } finally {
-            controller.close()
-            root.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(request, emptyList(), listOf(workspace))
+                assertEquals(setOf(workspace), controller.directoriesForTests(request))
+                controller.onPathChangedForTests(sourceRoot.resolve("New.kt"))
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(1, refreshed.get())
+                native.alive = false
+                controller.register(request, emptyList(), listOf(workspace))
+                assertTrue(sourceRoot in controller.directoriesForTests(request))
+                assertEquals(
+                    SnapshotFreshness.UNKNOWN,
+                    controller.freshness(FreshnessPolicy.AWAIT_CURRENT),
+                )
+            }
     }
 
     @Test
     fun `refreshed closure stops watching removed external roots`() {
-        val root = Files.createTempDirectory(Path.of("/tmp"), "indexino-watch-replace-")
-        val workspace = root.resolve("workspace")
-        val firstRoot = root.resolve("first")
-        val secondRoot = root.resolve("second")
-        val firstSource = firstRoot.resolve("src/main/kotlin/First.kt")
-        val secondSource = secondRoot.resolve("src/main/kotlin/Second.kt")
-        Files.createDirectories(workspace)
-        Files.createDirectories(firstSource.parent)
-        Files.createDirectories(secondSource.parent)
-        Files.writeString(firstSource, "class First")
-        Files.writeString(secondSource, "class Second")
-        val refreshes = AtomicInteger()
-        val controller =
-            AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { refreshes.incrementAndGet() },
+        val workspace = createWorkspace("removed-ext-ws")
+        val firstRoot = createWorkspace("removed-ext-1")
+        val secondRoot = createWorkspace("removed-ext-2")
+        val firstSource = writeFile(firstRoot.resolve("src/main/kotlin/First.kt"), "class First\n")
+        val secondSource =
+            writeFile(secondRoot.resolve("src/main/kotlin/Second.kt"), "class Second\n")
+        val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val refreshed = AtomicInteger()
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { refreshed.incrementAndGet() },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
-            controller.register(
-                request,
-                listOf(IndexedSource("first", firstRoot, "src/main/kotlin/First.kt")),
-            )
-            controller.register(
-                request,
-                listOf(IndexedSource("second", secondRoot, "src/main/kotlin/Second.kt")),
-            )
-
-            assertFalse(firstSource.parent in controller.directoriesForTests(request))
-            assertTrue(secondSource.parent in controller.directoriesForTests(request))
-            controller.onPathChangedForTests(firstSource)
-            Thread.sleep(DEBOUNCE_SETTLE_MILLIS)
-            assertEquals(0, refreshes.get())
-            controller.onPathChangedForTests(secondSource)
-            awaitRefresh(refreshes)
-        } finally {
-            controller.close()
-            root.toFile().deleteRecursively()
-        }
+            .use { controller ->
+                controller.register(
+                    request,
+                    listOf(indexed(firstRoot, firstSource, "first")),
+                    listOf(workspace, firstRoot),
+                )
+                controller.register(
+                    request,
+                    listOf(indexed(secondRoot, secondSource, "second")),
+                    listOf(workspace, secondRoot),
+                )
+                assertFalse(firstSource.parent in controller.directoriesForTests(request))
+                assertTrue(secondSource.parent in controller.directoriesForTests(request))
+                controller.onPathChangedForTests(firstSource)
+                scheduler.advanceByMillis(250L)
+                assertEquals(0, refreshed.get())
+                controller.onPathChangedForTests(secondSource)
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(1, refreshed.get())
+            }
     }
 
     @Test
     fun `overlapping external origins retain ancestor topology watches`() {
-        val root = Files.createTempDirectory("indexino-overlapping-origins-")
-        val workspace = Files.createDirectory(root.resolve("workspace"))
-        val external = Files.createDirectory(root.resolve("external"))
-        val nested = external.resolve("module")
-        val source = nested.resolve("src/main/kotlin/Same.kt")
-        Files.createDirectories(source.parent)
-        Files.writeString(source, "class Same")
-        val refreshes = AtomicInteger()
-        val controller =
+        val workspace = createWorkspace("overlap-ext-ws")
+        val external = createWorkspace("overlap-ext")
+        val source = writeFile(external.resolve("module/src/main/kotlin/Same.kt"), "class Same\n")
+        val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val refreshed = AtomicInteger()
+        val scheduler = FakeAutoRefreshScheduler()
+        AutoRefreshController(
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { refreshed.incrementAndGet() },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
+            )
+            .use { controller ->
+                controller.register(
+                    request,
+                    listOf(
+                        indexed(external.resolve("module"), source, "nested"),
+                        indexed(external, source, "outer"),
+                    ),
+                    listOf(workspace, external.resolve("module"), external),
+                )
+                assertTrue(external in controller.directoriesForTests(request))
+                controller.onPathChangedForTests(external.resolve("BUILD"))
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+                assertEquals(1, refreshed.get())
+            }
+    }
+
+    private fun verifyEditBeforeHandleRegistration(promoteForAwaitCurrent: Boolean) {
+        val workspace = createWorkspace("edit-before-reg-$promoteForAwaitCurrent")
+        val source = writeFile(workspace.resolve("app/src/main/kotlin/Panel.kt"), "class Panel\n")
+        val request = RefreshRequest.forScope(IndexScope.gradle(":app"))
+        val scheduler = FakeAutoRefreshScheduler()
+        val version = AtomicInteger(1)
+        val observed = CopyOnWriteArrayList<Int>()
+        lateinit var controller: AutoRefreshController
+        controller =
             AutoRefreshController(
-                workspace,
-                AutoRefreshMode.ENABLED,
-                refresh = { refreshes.incrementAndGet() },
+                workspace = workspace,
+                mode = AutoRefreshMode.ENABLED,
+                refresh = { received ->
+                    val seen = version.get()
+                    observed.add(seen)
+                    if (seen == 1) {
+                        version.set(2)
+                        controller.onPathChangedForTests(source)
+                    }
+                    val id = RefreshId.of("run-$seen")
+                    controller.onRefreshStarted(
+                        received,
+                        RefreshHandle(id, successfulResult(received, id)),
+                    )
+                },
+                clockNanos = scheduler::nowNanos,
+                scheduler = scheduler,
             )
-        try {
-            val request = RefreshRequest.forScope(IndexScope.gradle(":module"))
-            controller.register(
-                request,
-                listOf(
-                    IndexedSource("nested", nested, "src/main/kotlin/Same.kt"),
-                    IndexedSource("outer", external, "module/src/main/kotlin/Same.kt"),
-                ),
-            )
-            assertTrue(external in controller.directoriesForTests(request))
-            controller.onPathChangedForTests(external.resolve("BUILD"))
-            awaitRefresh(refreshes)
-        } finally {
-            controller.close()
-            root.toFile().deleteRecursively()
+        controller.use {
+            it.register(request, listOf(indexed(workspace, source)))
+            it.onPathChangedForTests(source)
+            val before = scheduler.immediateSubmitted()
+            if (promoteForAwaitCurrent) {
+                it.startQueuedForAwaitCurrent()
+            } else {
+                scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+            }
+            scheduler.awaitAndDrainImmediate(before + 1)
+            scheduler.advanceByMillis(DEFAULT_DEBOUNCE)
+            assertEquals(listOf(1, 2), observed)
         }
     }
 
-    private fun awaitRefresh(refreshes: AtomicInteger) {
-        repeat(100) {
-            if (refreshes.get() > 0) return
-            Thread.sleep(20L)
+    private fun awaitWaitingState(thread: Thread) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS)
+        while (
+            thread.state != Thread.State.WAITING &&
+                thread.state != Thread.State.TIMED_WAITING &&
+                thread.state != Thread.State.BLOCKED
+        ) {
+            if (System.nanoTime() >= deadline) {
+                throw AssertionError(
+                    "Timed out waiting for waiter thread to block (state=${thread.state})"
+                )
+            }
+            Thread.onSpinWait()
         }
-        assertTrue(refreshes.get() > 0, "No refresh was enqueued")
     }
+
+    private fun createWorkspace(name: String): Path =
+        Files.createDirectories(tempDir.resolve(name)).toRealPath()
+
+    private fun writeFile(path: Path, content: String): Path {
+        Files.createDirectories(path.parent)
+        Files.writeString(path, content)
+        return path
+    }
+
+    private fun indexed(root: Path, file: Path, originId: String = "workspace"): IndexedSource =
+        IndexedSource(originId, root, root.relativize(file).toString().replace('\\', '/'))
+
+    private fun topologyFor(sources: List<IndexedSource>): TopologyResult =
+        TopologyResult(
+            sourceFiles = sources.map { it.path },
+            topology = "gradle",
+            includeDeps = false,
+            scope = ":app",
+        )
 
     private fun successfulResult(request: RefreshRequest, id: RefreshId): RefreshResult =
         RefreshResult(
-            id,
-            RefreshOutcome.UPDATED,
-            WorkspaceGenerationId.of("generation"),
-            WorkspaceRevision(
-                "revision",
-                listOf(SourceOriginRevision(SourceOriginId.of("workspace"), null, "state", null)),
-            ),
-            request.scope,
-            IndexChanges(1, 0, 0),
+            refreshId = id,
+            outcome = dev.sebastiano.indexino.api.RefreshOutcome.UPDATED,
+            generation = WorkspaceGenerationId.of("generation"),
+            revision =
+                WorkspaceRevision(
+                    "revision",
+                    listOf(
+                        SourceOriginRevision(
+                            originId = SourceOriginId.of("workspace"),
+                            revision = null,
+                            stateFingerprint = "state",
+                            expectedRevision = null,
+                        )
+                    ),
+                ),
+            scope = request.scope,
+            changes = IndexChanges(1, 0, 0),
         )
 
-    private class TestNativeWatcher : NativeWorkspaceWatcher {
-        override val isAlive: Boolean = true
+    private class FakeNativeWatcher : NativeWorkspaceWatcher {
+        @Volatile var alive: Boolean = true
 
-        override fun close() = Unit
+        override val isAlive: Boolean
+            get() = alive
+
+        override fun close() {
+            alive = false
+        }
     }
 
     private companion object {
-        const val DEBOUNCE_SETTLE_MILLIS = 250L
-        const val COALESCED_QUIET_DEADLINE_MILLIS = 260L
+        const val DEFAULT_DEBOUNCE = AutoRefreshController.DEFAULT_DEBOUNCE_MILLIS
+        const val REAL_WATCH_DEBOUNCE_MILLIS = 10L
+        const val WAIT_SECONDS = 5L
     }
 }

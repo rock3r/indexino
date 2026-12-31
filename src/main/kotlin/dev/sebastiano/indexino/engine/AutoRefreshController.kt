@@ -41,6 +41,39 @@ internal interface NativeWorkspaceWatcher : AutoCloseable {
     val isAlive: Boolean
 }
 
+/** Schedules debounced refreshes, retries, and periodic reconciliation checks. */
+internal interface AutoRefreshScheduler {
+    fun execute(task: Runnable)
+
+    fun schedule(delayNanos: Long, task: Runnable)
+
+    fun scheduleWithFixedDelay(delayMillis: Long, task: Runnable)
+
+    fun shutdownNow()
+}
+
+private class ExecutorAutoRefreshScheduler : AutoRefreshScheduler {
+    private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "indexino-auto-refresh").apply { isDaemon = true }
+    }
+
+    override fun execute(task: Runnable) {
+        executor.execute(task)
+    }
+
+    override fun schedule(delayNanos: Long, task: Runnable) {
+        executor.schedule(task, delayNanos, TimeUnit.NANOSECONDS)
+    }
+
+    override fun scheduleWithFixedDelay(delayMillis: Long, task: Runnable) {
+        executor.scheduleWithFixedDelay(task, delayMillis, delayMillis, TimeUnit.MILLISECONDS)
+    }
+
+    override fun shutdownNow() {
+        executor.shutdownNow()
+    }
+}
+
 /** Runtime-owned, scope-derived watcher that coalesces filesystem hints into refresh requests. */
 @Suppress("TooManyFunctions", "LargeClass")
 internal class AutoRefreshController(
@@ -63,13 +96,13 @@ internal class AutoRefreshController(
         ((RefreshRequest, Set<Path>, Set<Path>) -> Indexino.TentativeHint?)? =
         null,
     private val nativeFlushForTests: (() -> Unit)? = null,
-    private val debounceMillis: Long = DEBOUNCE_MILLIS,
+    private val debounceMillis: Long = DEFAULT_DEBOUNCE_MILLIS,
+    private val clockNanos: () -> Long = System::nanoTime,
+    private val scheduler: AutoRefreshScheduler = ExecutorAutoRefreshScheduler(),
+    private val onScopeDirtied: (RefreshRequest) -> Unit = {},
 ) : AutoCloseable {
     private val closed = AtomicBoolean()
     private val watcherKind = AutoRefreshWatcherFactory.configuredKind()
-    private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
-        Thread(runnable, "indexino-auto-refresh").apply { isDaemon = true }
-    }
     private val requestsByDirectory = ConcurrentHashMap<Path, MutableSet<RefreshRequest>>()
     private val directoriesByRequest = ConcurrentHashMap<RefreshRequest, Set<Path>>()
     private val sourcePathsByRequest = ConcurrentHashMap<RefreshRequest, Set<Path>>()
@@ -178,17 +211,12 @@ internal class AutoRefreshController(
     }
 
     init {
-        scheduler.scheduleWithFixedDelay(
-            {
-                checkNativeCoverage()
-                uncovered.forEach { request ->
-                    if (!queued.contains(request) && !active.containsKey(request)) enqueue(request)
-                }
-            },
-            reconciliationIntervalMillis,
-            reconciliationIntervalMillis,
-            TimeUnit.MILLISECONDS,
-        )
+        scheduler.scheduleWithFixedDelay(reconciliationIntervalMillis) {
+            checkNativeCoverage()
+            uncovered.forEach { request ->
+                if (!queued.contains(request) && !active.containsKey(request)) enqueue(request)
+            }
+        }
     }
 
     @Suppress("CyclomaticComplexMethod")
@@ -373,7 +401,7 @@ internal class AutoRefreshController(
                         queued.add(request)
                 ) {
                     // Preserve the event's path hint instead of forcing a full topology refresh.
-                    val scheduledAt = System.nanoTime()
+                    val scheduledAt = clockNanos()
                     val changedAt = lastChangeNanos[request] ?: scheduledAt
                     scheduleDebounced(
                         request,
@@ -494,10 +522,11 @@ internal class AutoRefreshController(
     }
 
     private fun enqueue(request: RefreshRequest, path: Path? = null) {
+        var dirtied = false
         synchronized(stateLock) {
             if (closed.get()) return
             val epoch = dirtyEpoch.computeIfAbsent(request) { AtomicLong() }.incrementAndGet()
-            val changedAt = System.nanoTime()
+            val changedAt = clockNanos()
             lastChangeNanos[request] = changedAt
             if (
                 path == null ||
@@ -509,6 +538,7 @@ internal class AutoRefreshController(
             val paths = clusterPaths.getOrPut(request) { linkedSetOf() }
             if (paths.size <= MAX_LOCAL_CLUSTER_PATHS) paths.add(path ?: workspace)
             dirty.add(request)
+            dirtied = true
             retryAttempts.remove(request)
             if (
                 mode == AutoRefreshMode.DISABLED ||
@@ -516,9 +546,10 @@ internal class AutoRefreshController(
                     pendingLaunch.containsKey(request) ||
                     !queued.add(request)
             )
-                return
+                return@synchronized
             scheduleDebounced(request, epoch, changedAt)
         }
+        if (dirtied) onScopeDirtied(request)
     }
 
     @Suppress("CyclomaticComplexMethod")
@@ -681,38 +712,34 @@ internal class AutoRefreshController(
         firstChangeNanos: Long,
         delayNanos: Long = TimeUnit.MILLISECONDS.toNanos(debounceMillis),
     ) {
-        scheduler.schedule(
-            {
-                val launch =
-                    synchronized(stateLock) {
-                        val latestEpoch = dirtyEpoch[request]?.get() ?: epoch
-                        val now = System.nanoTime()
-                        val remainingQuietNanos =
-                            TimeUnit.MILLISECONDS.toNanos(debounceMillis) -
-                                (now - (lastChangeNanos[request] ?: firstChangeNanos))
-                        if (
-                            !closed.get() &&
-                                queued.contains(request) &&
-                                latestEpoch != epoch &&
-                                now - firstChangeNanos < maxDebounceNanos &&
-                                remainingQuietNanos > 0
-                        ) {
-                            scheduleDebounced(
-                                request,
-                                latestEpoch,
-                                firstChangeNanos,
-                                remainingQuietNanos,
-                            )
-                            false
-                        } else {
-                            queued.remove(request) && claimLaunch(request)
-                        }
+        scheduler.schedule(delayNanos) {
+            val launch =
+                synchronized(stateLock) {
+                    val latestEpoch = dirtyEpoch[request]?.get() ?: epoch
+                    val now = clockNanos()
+                    val remainingQuietNanos =
+                        TimeUnit.MILLISECONDS.toNanos(debounceMillis) -
+                            (now - (lastChangeNanos[request] ?: firstChangeNanos))
+                    if (
+                        !closed.get() &&
+                            queued.contains(request) &&
+                            latestEpoch != epoch &&
+                            now - firstChangeNanos < maxDebounceNanos &&
+                            remainingQuietNanos > 0
+                    ) {
+                        scheduleDebounced(
+                            request,
+                            latestEpoch,
+                            firstChangeNanos,
+                            remainingQuietNanos,
+                        )
+                        false
+                    } else {
+                        queued.remove(request) && claimLaunch(request)
                     }
-                if (launch) launch(request)
-            },
-            delayNanos,
-            TimeUnit.NANOSECONDS,
-        )
+                }
+            if (launch) launch(request)
+        }
     }
 
     private fun linkedSourceRoute(path: Path): Boolean =
@@ -729,15 +756,10 @@ internal class AutoRefreshController(
         ) {
             return
         }
-        scheduler.schedule(
-            {
-                val launch =
-                    synchronized(stateLock) { queued.remove(request) && claimLaunch(request) }
-                if (launch) launch(request)
-            },
-            RETRY_DELAYS_MILLIS[attempt - 1],
-            TimeUnit.MILLISECONDS,
-        )
+        scheduler.schedule(TimeUnit.MILLISECONDS.toNanos(RETRY_DELAYS_MILLIS[attempt - 1])) {
+            val launch = synchronized(stateLock) { queued.remove(request) && claimLaunch(request) }
+            if (launch) launch(request)
+        }
     }
 
     private fun removeRequestFromDirectory(directory: Path, request: RefreshRequest) {
@@ -959,17 +981,18 @@ internal class AutoRefreshController(
         path.parent?.any { segment -> segment.toString() == GIT_DIRECTORY } == true ||
             path.startsWith(dev.sebastiano.indexino.api.InProcessCacheLayout.cacheRoot())
 
-    private companion object {
-        const val GIT_DIRECTORY = ".git"
-        const val DEBOUNCE_MILLIS = 150L
-        const val MAX_LOCAL_CLUSTER_PATHS = 5
-        const val MAX_ACTIVE_PARENTS = 64
-        const val MAX_OBSERVED_EVENTS = 256
-        val MAX_DEBOUNCE_NANOS = TimeUnit.SECONDS.toNanos(30)
-        const val RECONCILIATION_INTERVAL_MILLIS = 30_000L
-        const val MAX_RETRY_ATTEMPTS = 3
-        const val MAX_MODULE_DISCOVERY_DEPTH = 6
-        val RETRY_DELAYS_MILLIS = longArrayOf(1_000L, 5_000L, 30_000L)
-        val SOURCE_ROOT_NAMES = setOf("kotlin", "java", "resources", "res", "composeResources")
+    internal companion object {
+        private const val GIT_DIRECTORY = ".git"
+        internal const val DEFAULT_DEBOUNCE_MILLIS = 150L
+        private const val MAX_LOCAL_CLUSTER_PATHS = 5
+        private const val MAX_ACTIVE_PARENTS = 64
+        private const val MAX_OBSERVED_EVENTS = 256
+        private val MAX_DEBOUNCE_NANOS = TimeUnit.SECONDS.toNanos(30)
+        private const val RECONCILIATION_INTERVAL_MILLIS = 30_000L
+        private const val MAX_RETRY_ATTEMPTS = 3
+        private const val MAX_MODULE_DISCOVERY_DEPTH = 6
+        private val RETRY_DELAYS_MILLIS = longArrayOf(1_000L, 5_000L, 30_000L)
+        private val SOURCE_ROOT_NAMES =
+            setOf("kotlin", "java", "resources", "res", "composeResources")
     }
 }
